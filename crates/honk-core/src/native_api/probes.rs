@@ -8,8 +8,9 @@ use axum::{
 use honk_config::{Config, node::Node};
 use honk_outbound::{
     alive::{
-        GroupProbeContext, HealthMeasurement, HealthObservation, HealthPurpose, HealthState,
-        HealthTransport, HealthWarmth, IpVersion, ProbeDomain, ProbeMeasurement, ProbeTicket,
+        AliveDialerSet, GroupProbeContext, HealthMeasurement, HealthObservation, HealthPurpose,
+        HealthState, HealthTransport, HealthWarmth, IpVersion, ProbeDomain, ProbeMeasurement,
+        ProbeTicket,
     },
     group::{GroupManager, GroupMember, SelectionNetwork},
     runtime::OutboundRuntimeRegistry,

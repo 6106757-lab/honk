@@ -164,6 +164,63 @@ async fn raw_probe_keeps_family_and_typed_health_out_of_http_ranking() {
 }
 
 #[tokio::test]
+async fn manual_node_probe_records_latency_into_node_list_and_collections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = node(listener.local_addr().unwrap());
+    let id = node.id;
+    let mut config = Config::default();
+    config.nodes.push(node);
+    let state = state(config).await;
+    let peer = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+    });
+    let input = request(
+        json!({"type":"node","node_id":id.to_string()}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let plan = capture(&state, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap();
+    let mut plan = prepare(plan).await.unwrap();
+    let (_stop, receiver) = watch::channel(false);
+    execute(
+        &state,
+        &mut plan,
+        Instant::now() + Duration::from_secs(2),
+        receiver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.result.results.len(), 1);
+    let row = &plan.result.results[0];
+    assert!(row.health_updated);
+    assert_eq!(row.state, "healthy");
+    assert!(row.latency_ms.is_some());
+    assert!(
+        state
+            .alive_set
+            .health_samples(id)
+            .iter()
+            .any(
+                |(sample, _)| sample.measurement == HealthMeasurement::TcpConnect
+                    && sample.ip_version == IpVersion::V4
+                    && sample.latency.is_some()
+            ),
+        "a manual node probe must land in the catalog-visible node list"
+    );
+    assert!(
+        state
+            .alive_set
+            .get_moving_average(id, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some(),
+        "a manual node probe must land in the latency collections"
+    );
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn configured_nondefault_http_port_survives_request_drop_and_replay() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -457,6 +514,11 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                 expected["latency_ms"] = actual["latency_ms"].clone();
             }
             assert_eq!(group["runtime"]["health"], json!(expected));
+            // A front-free group probe also records the leaf in the member's
+            // global observations, so a check_url-less subgroup falls back to
+            // that sample for its member instead of showing nothing. The
+            // subgroup's own group observations stay empty: the probe was
+            // recorded against root, not against the subgroup.
             for name in ["left", "right"] {
                 let unrelated = body(
                     super::super::catalog::group(&state, &identity.groups[name], &uri, &id)
@@ -464,7 +526,19 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                         .unwrap(),
                 )
                 .await;
-                assert_eq!(unrelated["runtime"]["health"], json!([]));
+                let health = unrelated["runtime"]["health"].as_array().unwrap();
+                assert_eq!(health.len(), 1);
+                assert_eq!(health[0]["member_id"], leaf.to_string());
+                assert_eq!(health[0]["measurement"], "http_headers");
+                assert_eq!(health[0]["state"], "healthy");
+                assert!(health[0]["moving_avg_ms"].is_number());
+                assert!(health[0]["avg10_ms"].is_number());
+                assert!(
+                    state
+                        .alive_set
+                        .group_health_observations(Uuid::parse_str(&identity.groups[name]).unwrap())
+                        .is_empty()
+                );
             }
             let nodes = body(
                 super::super::catalog::nodes(&state, &"/api/v1/nodes".parse().unwrap(), &id)
@@ -472,13 +546,18 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     .unwrap(),
             )
             .await;
-            assert!(
-                nodes["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|node| node["health"] == json!([]))
-            );
+            // The same global write is what the node list shows: the probed
+            // leaf carries its sample, every other node stays empty.
+            for node in nodes["nodes"].as_array().unwrap() {
+                if node["id"] == leaf.to_string() {
+                    let health = node["health"].as_array().unwrap();
+                    assert_eq!(health.len(), 1);
+                    assert_eq!(health[0]["measurement"], "http_headers");
+                    assert_eq!(health[0]["state"], "healthy");
+                } else {
+                    assert_eq!(node["health"], json!([]));
+                }
+            }
         }
         peer.await.unwrap();
     }

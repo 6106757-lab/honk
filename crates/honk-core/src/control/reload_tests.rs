@@ -2180,6 +2180,54 @@ async fn valid_reload_commits() {
     ));
 }
 
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn reload_keeps_manual_probe_retention_armed() {
+    use honk_outbound::alive::{HealthMeasurement, HealthObservation, IpVersion, ProbeDomain};
+    use std::time::{Duration, SystemTime};
+
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    config.global.nfqueue_enable = false;
+    config.experimental.native_api.enabled = true;
+    config.experimental.native_api.allow_anonymous_loopback = true;
+    let node = canonical_socks5("reload-probe", "127.0.0.1", 9, None);
+    let node_id = node.id;
+    config.nodes.push(node);
+    config.groups.push(honk_config::group::Group {
+        name: "reload-probe-group".into(),
+        nodes: vec![node_id],
+        ..Default::default()
+    });
+    let mut cp = control_plane(config.clone());
+    let _native = crate::native_api::observation::NativeObservation::attach(&mut cp).await;
+    let sample = |second: u64| {
+        HealthObservation::probe(
+            ProbeDomain::Tcp,
+            HealthMeasurement::TcpConnect,
+            IpVersion::V4,
+            Some(Duration::from_millis(1)),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(second),
+        )
+    };
+    let ticket = cp.alive_set.probe_ticket(node_id);
+    assert!(cp.alive_set.complete_probe(&ticket, None, sample(1)));
+    let mut reloaded = config.clone();
+    reloaded.global.check_tolerance_ms += 1;
+    assert!(
+        cp.apply_runtime_config(reloaded, Default::default(), &DrainTracker::new())
+            .await
+            .accepted()
+    );
+    // A ticket taken after the reload must still complete: the reload
+    // invalidates the old epoch and the probe-state sync re-arms a new one.
+    // Invalidating after the sync used to leave the epoch empty, so every
+    // manual probe after any reload was silently dropped.
+    let ticket = cp.alive_set.probe_ticket(node_id);
+    assert!(cp.alive_set.complete_probe(&ticket, None, sample(2)));
+    assert!(!cp.alive_set.health_observations(node_id).is_empty());
+}
+
 #[tokio::test]
 async fn identical_effective_reload_retains_runtime_identity_and_writes_nothing() {
     let cp = test_cp().await;

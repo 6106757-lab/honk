@@ -270,6 +270,32 @@ impl AliveDialerSet {
         }
     }
 
+    /// Record one manual native-probe latency into the latency collections,
+    /// after the same registration check periodic probes use. The check and
+    /// the write happen in one call so a re-registration between them cannot
+    /// let a stale ticket write to a replaced node. Returns false when the
+    /// ticket's registration no longer matches, writing nothing. A dead node
+    /// still needs the usual consecutive successes before the moving average
+    /// moves; the record counts toward that recovery.
+    pub fn record_manual_probe_latency(
+        &self,
+        ticket: &ProbeTicket,
+        domain: ProbeDomain,
+        ipver: IpVersion,
+        latency: Duration,
+    ) -> bool {
+        let registered = self.registered.read();
+        if !Self::same_registration(registered.get(&ticket.node), ticket.registration.as_ref()) {
+            return false;
+        }
+        // Hold the guard across the write: a re-registration between the
+        // check and `record_probe_latency` must block (its `write()` waits
+        // for this `read()`), so a stale ticket cannot write to a replaced
+        // node. Lock order matches `register_node` (registered, then states).
+        self.record_probe_latency(ticket.node, domain, ipver, latency);
+        true
+    }
+
     /// Retain the exact typed sample, without changing legacy liveness or latency.
     /// All native probes require the captured target epoch to remain current.
     pub fn complete_probe(
@@ -742,5 +768,70 @@ mod tests {
         assert!(retained.iter().all(|sample| sample.node_id == node));
         let block = set.probe_ticket(honk_config::config::BLOCK_NODE_ID);
         assert!(!set.complete_probe(&block, None, sample()));
+    }
+
+    #[test]
+    fn manual_probe_latency_writes_only_for_current_registration() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(1);
+        set.enable_health_history();
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        let ticket = set.probe_ticket(node);
+        assert!(set.record_manual_probe_latency(
+            &ticket,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(10),
+        ));
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            Some(Duration::from_millis(10))
+        );
+        // Re-registration replaces the Arc, so the old ticket no longer matches.
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        assert!(!set.record_manual_probe_latency(
+            &ticket,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(20),
+        ));
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            Some(Duration::from_millis(10)),
+            "a stale ticket must not move the average"
+        );
+    }
+
+    #[test]
+    fn manual_probe_latency_counts_toward_dead_node_recovery() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(1);
+        set.enable_health_history();
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        // Forced death bypasses the new-node grace period; a single probe
+        // failure would not (threshold 3, grace 60s).
+        set.report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+        let ticket = set.probe_ticket(node);
+        assert!(set.record_manual_probe_latency(
+            &ticket,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(10),
+        ));
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            None,
+            "one success must not revive a dead node"
+        );
+        assert!(set.record_manual_probe_latency(
+            &ticket,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(20),
+        ));
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            Some(Duration::from_millis(20))
+        );
     }
 }
