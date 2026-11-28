@@ -468,7 +468,7 @@ REALITY 以自有认证替代普通证书校验。对端叶证书必须是临时
 
 共享 VLESS/Trojan/VMess transport 仅在首次 TLS 握手完成后收到非 ed25519
 叶证书时，允许一次兼容尝试：关闭该连接，向同一 peer 地址新建带 bypass mark
-的 TCP socket，并只通告 X25519。SNI、服务端公钥和 short ID 不变；SSL 状态、
+的 TCP socket，并通告与首次尝试相反的 key-share 集合：首次 hybrid 则重试时仅通告 X25519，首次仅 X25519 则重试时通告 hybrid 集合。SNI、服务端公钥和 short ID 不变；SSL 状态、
 client random 与临时密钥全部重新生成。新连接仍须通过同一 REALITY HMAC 认证，
 之后才能发送代理头或应用数据。ed25519 HMAC 错误、缺失证书、TLS/IO 错误或
 HRR 不触发兼容尝试；第二次尝试的任何失败都是最终失败。
