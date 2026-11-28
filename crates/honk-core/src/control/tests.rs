@@ -3172,6 +3172,95 @@ async fn udp_group_detour_refuses_non_riding_protocol_before_dialing() {
     );
 }
 
+/// A handle with the production proxy handlers, not the detour tripwire:
+/// the tripwire returns a working transport without resolving the detour,
+/// so only a real handler can surface an empty-group setup failure.
+fn real_udp_test_handle(config: Config) -> ControlPlaneHandle {
+    let router =
+        crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
+            .unwrap();
+    let mut control_plane = ControlPlane::new(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
+        crate::dns::DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+        udp_test_forwarder(),
+    )
+    .unwrap();
+    // The production endpoint pool binds real UDP reply sockets, which the
+    // sandbox blocks (EPERM); the test pool keeps the flow off real sockets,
+    // the same swap `udp_test_handle` makes.
+    control_plane.udp_pool = Arc::new(
+        crate::control::udp_endpoint::UdpEndpointPool::with_reply_socket_factory(
+            1,
+            Arc::new(UdpTestReplySocketFactory),
+        ),
+    );
+    control_plane.spawn_handle()
+}
+
+/// A Trojan rider on an empty detour group is charged for the setup
+/// failure: the detoured UDP dial resolves the group before any socket,
+/// so two preparations strike-demote the rider in DataUdp. Socks5/SS/VLESS
+/// riders must not be used here: the guard in `prepare_udp_candidates`
+/// refuses them with a plain error that already demotes via the `None` arm.
+#[tokio::test]
+async fn udp_detour_setup_failure_demotes_rider() {
+    let mut ride = Node {
+        name: "ride-trojan".into(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Trojan,
+        ),
+        address: "127.0.0.1".into(),
+        port: 10443,
+        ..Default::default()
+    };
+    ride.id = ride.derive_id();
+    let mut ride_group = Group {
+        name: "ride".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![ride.id],
+        ..Default::default()
+    };
+    ride_group.detour = Some("empty".into());
+    let mut config = udp_test_config(
+        "ride",
+        vec![ride.clone()],
+        vec![
+            ride_group,
+            Group {
+                name: "empty".into(),
+                policy: honk_config::group::GroupPolicy::Selector,
+                nodes: vec![],
+                ..Default::default()
+            },
+        ],
+    );
+    config.ensure_builtin_nodes();
+    let handle = real_udp_test_handle(config);
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "a fresh rider carries no strike"
+    );
+    serve_test_udp(&handle).await.unwrap();
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "one setup failure is below the two-failure strike threshold"
+    );
+    serve_test_udp(&handle).await.unwrap();
+    assert!(
+        handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "the second consecutive setup failure must strike-demote the rider"
+    );
+}
+
 #[tokio::test]
 async fn udp_dns_udp_liveness_keeps_explicit_node_selectable_in_production() {
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
