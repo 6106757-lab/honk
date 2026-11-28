@@ -869,3 +869,231 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
     assert!(literal.resolve().await.unwrap().is_some());
     assert_eq!(reason(), None);
 }
+
+/// Loopback stand-in for a detour leg: the rider dials the target directly,
+/// but rides its own detour when the caller names one; the front answers on
+/// its own server address, the way dialing a real front reaches its listener.
+struct DetourLoopbackOutbound {
+    front_dials: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl TcpOutbound for DetourLoopbackOutbound {
+    async fn dial(
+        &self,
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        // Only the front node is dialed for its own server; every other node
+        // dials the target it was asked for.
+        let addr = if node.name == "front" {
+            self.front_dials
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            node.address.parse()?
+        } else {
+            target
+        };
+        Ok(ProxyStream {
+            stream: Box::new(tokio::net::TcpStream::connect(addr).await?),
+            target_addr: addr,
+            target_domain: target_domain.map(str::to_owned),
+        })
+    }
+
+    async fn dial_runtime_detoured(
+        &self,
+        _runtime: Arc<honk_outbound::runtime::NodeRuntime>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        detour: &Arc<honk_outbound::proxy::detour::DetourPath>,
+    ) -> anyhow::Result<ProxyStream> {
+        let stream = detour
+            .connect(
+                target,
+                connect_timeout,
+                &honk_outbound::proxy::detour::DetourDialCtx::root(connect_timeout),
+            )
+            .await?;
+        Ok(ProxyStream {
+            stream,
+            target_addr: target,
+            target_domain: target_domain.map(str::to_owned),
+        })
+    }
+}
+
+/// Loopback HTTP peer: accepts one connection and answers 204 to every
+/// request head until the peer closes.
+async fn detour_probe_peer() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        loop {
+            let mut byte = [0];
+            if stream.read_exact(&mut byte).await.is_err() {
+                return;
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                if stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                buf.clear();
+            }
+        }
+    });
+    (addr, task)
+}
+
+/// A port nothing listens on: bind, take the address, drop the listener.
+async fn closed_loopback_port() -> SocketAddr {
+    tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn detour_probe_nodes(front_addr: SocketAddr) -> (Node, Node) {
+    let mut rider = Node {
+        name: "rider".into(),
+        address: "127.0.0.1:1".into(),
+        host: "127.0.0.1".into(),
+        port: 1,
+        outbound: honk_config::node::OutboundConfig::from_protocol(NodeProtocol::Socks5),
+        ..Node::default()
+    };
+    rider.id = rider.derive_id();
+    let mut front = Node {
+        name: "front".into(),
+        address: front_addr.to_string(),
+        host: "127.0.0.1".into(),
+        port: front_addr.port(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(NodeProtocol::Socks5),
+        ..Node::default()
+    };
+    front.id = front.derive_id();
+    (rider, front)
+}
+
+async fn detour_probe_setup(
+    front_up: bool,
+    bind: bool,
+) -> (
+    ProxyHttpProber,
+    uuid::Uuid,
+    SocketAddr,
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (peer_addr, peer) = detour_probe_peer().await;
+    let front_addr = if front_up {
+        peer_addr
+    } else {
+        closed_loopback_port().await
+    };
+    let (rider, front) = detour_probe_nodes(front_addr);
+    let nodes = vec![rider.clone(), front.clone()];
+    let front_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(DetourLoopbackOutbound {
+            front_dials: Arc::clone(&front_dials),
+        }),
+    ));
+    let registry = Arc::new(registry);
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
+    if bind {
+        let path = honk_outbound::proxy::detour::DetourPath::new(
+            Arc::clone(&registry),
+            Arc::clone(&generation),
+            front.id,
+            NodeProtocol::Socks5,
+        );
+        assert!(generation.bind_detour(rider.id, Arc::new(path)));
+    }
+    let mut config = Config {
+        nodes: nodes.clone(),
+        ..Config::default()
+    };
+    config.global.tcp_check_url = vec![format!("http://{peer_addr}/")];
+    let prober = ProxyHttpProber::new(
+        Arc::new(RwLock::new(Arc::new(config))),
+        Arc::clone(&registry),
+        Arc::new(parking_lot::RwLock::new(Arc::clone(&generation))),
+        "HEAD".into(),
+        Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+            &[],
+            &nodes,
+        )))),
+    );
+    (prober, rider.id, peer_addr, peer, front_dials)
+}
+
+async fn probe_rider(
+    prober: &ProxyHttpProber,
+    rider_id: uuid::Uuid,
+    peer_addr: SocketAddr,
+) -> HttpProbeResult {
+    prober
+        .probe_http(
+            rider_id,
+            peer_addr,
+            &format!("http://{peer_addr}/"),
+            Duration::from_secs(2),
+            Default::default(),
+        )
+        .await
+        .result
+}
+
+#[tokio::test]
+async fn http_probe_rides_own_detour_when_front_answers() {
+    let (prober, rider_id, peer_addr, peer, front_dials) = detour_probe_setup(true, true).await;
+    let result = probe_rider(&prober, rider_id, peer_addr).await;
+    peer.abort();
+    assert!(
+        matches!(result, HttpProbeResult::WarmSuccess(_)),
+        "probe through a live front must succeed, got {result:?}"
+    );
+    assert_eq!(
+        front_dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "probe must reach the peer through the front, not directly"
+    );
+}
+
+#[tokio::test]
+async fn http_probe_fails_when_own_detour_front_is_down() {
+    let (prober, rider_id, peer_addr, peer, _) = detour_probe_setup(false, true).await;
+    let result = probe_rider(&prober, rider_id, peer_addr).await;
+    peer.abort();
+    assert!(
+        !matches!(result, HttpProbeResult::WarmSuccess(_)),
+        "probe through a dead front must fail, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_probe_without_detour_ignores_down_front() {
+    let (prober, rider_id, peer_addr, peer, _) = detour_probe_setup(false, false).await;
+    let result = probe_rider(&prober, rider_id, peer_addr).await;
+    peer.abort();
+    assert!(
+        matches!(result, HttpProbeResult::WarmSuccess(_)),
+        "unbound probe must still dial direct, got {result:?}"
+    );
+}
