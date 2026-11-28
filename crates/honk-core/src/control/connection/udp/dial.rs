@@ -320,20 +320,20 @@ impl ControlPlaneHandle {
                 let runtime_generation = Arc::clone(runtime_generation);
                 // A hop-tagged failure blames the front that actually
                 // failed, not the rider that asked for the dial; a setup
-                // failure names no node at all, so nobody's liveness is
-                // charged for it.
+                // failure names no front — the leg never got a node — so
+                // the rider that asked for the dial is charged, as before
+                // the hop attribution landed.
                 Arc::new(
                     move |node, error| match honk_outbound::proxy::failed_hop(error) {
                         Some(hop) => {
-                            if let Some(front) = hop.node {
-                                report_dial_failure_if_current(
-                                    &runtime_generation,
-                                    &alive_set,
-                                    front,
-                                    ProbeDomain::DataUdp,
-                                    scheduler_ipver,
-                                );
-                            }
+                            let blamed = hop.node.unwrap_or(node.id);
+                            report_dial_failure_if_current(
+                                &runtime_generation,
+                                &alive_set,
+                                blamed,
+                                ProbeDomain::DataUdp,
+                                scheduler_ipver,
+                            );
                         }
                         None => {
                             report_dial_failure_if_current(
