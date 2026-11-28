@@ -2285,18 +2285,17 @@ mod node_detour_tests {
         assert!(error.contains("detour"), "{error}");
     }
 
-    /// Two groups carrying each other never reach a node.
+    /// Two member-free groups carrying each other never reach a node, so
+    /// their detour ping-pong is still a cycle. (A member that escapes
+    /// would rescue the group; that is the multi-member narrowing.)
     #[test]
     fn a_cycle_of_group_detours_is_rejected() {
         let mut config = Config::default();
         config.ensure_builtin_nodes();
-        config.nodes.push(detour_node("front", 443));
-        let front_id = config.nodes.last().expect("front was just pushed").id;
         for (name, detour) in [("left", "right"), ("right", "left")] {
             config.groups.push(crate::group::Group {
                 name: name.into(),
                 policy: crate::node::GroupPolicy::Selector,
-                nodes: vec![front_id],
                 detour: Some(detour.into()),
                 ..Default::default()
             });
