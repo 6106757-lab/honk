@@ -75,7 +75,7 @@ full:a.example b.example
 domain:corp.example gateway.example
 ```
 
-目标与 matcher 名称一样归一化，且必须是有效主机名；名称与地址混写、写两个域名，或精确名称以自身为别名，都属于无效规则。查询别名的 A 或 AAAA 时，honk 以相同 qtype 让目标走完整管线（hosts、request 规则、缓存、上游）。应答先给出从查询名称经各级别名到目标的 `CNAME` 记录，再附上目标应答中的 CNAME 和所请求的地址记录。本地别名 CNAME 与本地地址记录使用 60 秒 TTL；来自目标应答的记录保留目标自身的 TTL 策略。合成的应答不缓存；目标查询保留调用者的缓存策略，包括显式绕过缓存。
+目标与 matcher 名称一样归一化，且必须是有效主机名；名称与地址混写、写两个域名，或精确名称以自身为别名，都属于无效规则。形如 `192.0.2.x` 的 IPv4 形目标不是有效主机名，属于无效规则。查询别名的 A 或 AAAA 时，honk 以相同 qtype 让目标走完整管线（hosts、request 规则、缓存、上游）。应答先给出从查询名称经各级别名到目标的 `CNAME` 记录，再附上目标应答中的 CNAME 和所请求的地址记录。本地别名 CNAME 与本地地址记录使用 60 秒 TTL；来自目标应答的记录保留目标自身的 TTL 策略。合成的应答不缓存；目标查询保留调用者的缓存策略，包括显式绕过缓存。
 
 派生的目标查询要求恰好一个问题（`QD=1`）、answer 与 authority section 为空（`AN=NS=0`），且 additional section 为空或恰好包含一个 OPT（`AR=0` 或 `1`）。派生查询替换 QNAME，保留事务 ID、全部 header flags、QTYPE 和 QCLASS。存在 OPT 时，精确保留其 class、TTL 和选项字节，并独立编码其根名称 owner，不依赖原问题的编码。其他 section 形状会在目标 I/O 前失败；honk 不会静默丢弃记录，也不会回退到查询原始名称。
 
