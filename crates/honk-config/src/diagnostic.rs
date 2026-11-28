@@ -223,6 +223,7 @@ pub(crate) fn project_legacy(d: ConfigDiagnostic, source: SourceRef) -> Detailed
         "global.auto_config_kernel_parameter",
         "global.store_subscribe",
         "global.check_interval",
+        "global.latency_check_interval",
         "global.check_tolerance",
         "global.allow_insecure",
         "global.sniffing_timeout",

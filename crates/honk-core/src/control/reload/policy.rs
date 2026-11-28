@@ -94,6 +94,9 @@ pub(crate) fn restart_required_changes(
     if old_global.check_interval_secs != new_global.check_interval_secs {
         changed.push(field!("global.check_interval"));
     }
+    if old_global.latency_check_interval_secs != new_global.latency_check_interval_secs {
+        changed.push(field!("global.latency_check_interval"));
+    }
     let old_http = http_probe_inputs(old_global);
     let new_http = http_probe_inputs(new_global);
     if old_http.map(|input| input.0) != new_http.map(|input| input.0) {

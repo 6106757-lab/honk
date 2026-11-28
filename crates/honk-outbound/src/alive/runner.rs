@@ -370,6 +370,52 @@ impl AliveDialerSet {
         }
     }
 
+    /// Full latency sweep: probe every registered node on TCP, ignoring
+    /// idle suspension, so nodes that only belong to URLTest groups still
+    /// gain a fresh latency record. Backoff still gates (`should_probe`),
+    /// so a shorter-than-default sweep interval cannot hammer dead nodes;
+    /// UDP is not swept (TCP latency is what selection ranks on).
+    pub(crate) async fn run_full_latency_sweep_concurrent(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+    ) {
+        // Held for the whole sweep so probe accounting outlives the cycle.
+        let Ok(_permit) = self.acquire_health_probe() else {
+            return;
+        };
+        let nodes: Vec<_> = self
+            .registered
+            .read()
+            .iter()
+            .map(|(id, node)| (*id, Arc::clone(node)))
+            .collect();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (id, _registration) in nodes {
+            // Suspension is ignored here by design; only backoff gates.
+            let tcp_due = [IpVersion::V4, IpVersion::V6]
+                .into_iter()
+                .any(|ipver| self.should_probe(id, ProbeDomain::Tcp, ipver));
+            if !tcp_due {
+                continue;
+            }
+            let this = self.clone();
+            let permit = semaphore.clone();
+            join_set.spawn(async move {
+                let _permit = permit.acquire().await;
+                this.probe_node(id, timeout).await;
+            });
+        }
+
+        while let Some(result) = join_set.join_next().await {
+            if result.is_err() {
+                self.health_worker_failed();
+            }
+        }
+    }
+
     async fn run_custom_url_recovery_cycle(
         self: &Arc<Self>,
         timeout: Duration,
@@ -693,17 +739,22 @@ impl AliveDialerSet {
     pub fn spawn_health_check_loop(
         self: &Arc<Self>,
         interval: Duration,
+        latency_interval: Duration,
         timeout: Duration,
     ) -> tokio::task::JoinHandle<()> {
-        self.spawn_health_check_loop_concurrent(interval, timeout, 10)
+        self.spawn_health_check_loop_concurrent(interval, latency_interval, timeout, 10)
     }
 
     /// Spawn periodic, recovery, and emergency probes through bounded worker
     /// pools. Triggered work is node-deduplicated; full periodic cycles and
-    /// dead-node recovery checks remain independently scheduled.
+    /// dead-node recovery checks remain independently scheduled. A slow
+    /// `latency_interval` ticker additionally sweeps every registered node
+    /// regardless of idle suspension (see
+    /// [`Self::run_full_latency_sweep_concurrent`]).
     pub fn spawn_health_check_loop_concurrent(
         self: &Arc<Self>,
         interval: Duration,
+        latency_interval: Duration,
         timeout: Duration,
         concurrency: usize,
     ) -> tokio::task::JoinHandle<()> {
@@ -736,6 +787,16 @@ impl AliveDialerSet {
                 recovery_interval,
             );
             recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Full latency sweeps ignore idle suspension, so they run on
+            // their own slow cadence instead of counting full cycles.
+            // A zero interval cannot come from config (validated positive);
+            // clamp defensively so a direct caller cannot panic the ticker.
+            let latency_interval = latency_interval.max(Duration::from_secs(1));
+            let mut latency_ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + latency_interval,
+                latency_interval,
+            );
+            latency_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if *mode.borrow_and_update() != HealthMode::Running {
                     while let Some(result) = emergency_workers.join_next().await {
@@ -798,6 +859,9 @@ impl AliveDialerSet {
                     }
                     _ = recovery_ticker.tick() => {
                         this.run_recovery_check_cycle_concurrent(timeout, concurrency).await;
+                    }
+                    _ = latency_ticker.tick() => {
+                        this.run_full_latency_sweep_concurrent(timeout, concurrency).await;
                     }
                 }
             }

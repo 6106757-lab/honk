@@ -413,6 +413,7 @@ async fn test_emergency_probe_keeps_udp_cooldown() {
     }
     let owner = set.spawn_health_check_loop_concurrent(
         Duration::from_secs(3600),
+        Duration::from_secs(3600),
         Duration::from_secs(1),
         1,
     );
@@ -2520,6 +2521,7 @@ async fn health_shutdown_drains_nested_probe_and_stops_loop() {
         }));
         let owner = set.spawn_health_check_loop_concurrent(
             Duration::from_secs(3600),
+            Duration::from_secs(3600),
             Duration::from_secs(30),
             1,
         );
@@ -3049,6 +3051,78 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
 }
 
 #[tokio::test]
+async fn full_latency_sweep_probes_suspended_nodes() {
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    let node = id(301);
+    set.register_node(node, "suspended".into(), "127.0.0.1:1".into());
+    set.sync_idle_groups(&[idle_reg(
+        "g_idle",
+        vec![node],
+        Some(Duration::from_secs(3600)),
+        IdleGroupKind::Automatic,
+    )]);
+    assert!(set.is_probe_suspended(node));
+
+    set.run_full_latency_sweep_concurrent(Duration::from_secs(1), 4)
+        .await;
+    assert_eq!(
+        calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![node]
+    );
+    assert!(
+        set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some(),
+        "sweep must record latency for the suspended node"
+    );
+}
+
+#[tokio::test]
+async fn full_health_cycle_skips_suspended_nodes() {
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    let node = id(302);
+    set.register_node(node, "suspended".into(), "127.0.0.1:1".into());
+    set.sync_idle_groups(&[idle_reg(
+        "g_idle",
+        vec![node],
+        Some(Duration::from_secs(3600)),
+        IdleGroupKind::Automatic,
+    )]);
+    assert!(set.is_probe_suspended(node));
+
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+        .await;
+    assert!(
+        calls.lock().is_empty(),
+        "non-sweep cycles must not probe suspended nodes"
+    );
+    assert!(
+        set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4)
+            .is_none(),
+        "non-sweep cycles must not record latency for suspended nodes"
+    );
+}
+
+#[tokio::test]
 async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
     let set = Arc::new(AliveDialerSet::new());
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -3351,6 +3425,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
 
     let loop_task = set.spawn_health_check_loop_concurrent(
         Duration::from_secs(3600),
+        Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
     );
@@ -3628,6 +3703,7 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
     })));
 
     let loop_task = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
         Duration::from_secs(3600),
         Duration::from_secs(1),
         2,

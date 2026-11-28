@@ -225,6 +225,12 @@ impl ControlPlane {
             let c = self.config.read().await;
             c.global.check_interval_secs
         };
+        // Restart-required, like `check_interval_secs`: the loop is spawned
+        // once here and a reload never respawns it.
+        let latency_interval_secs = {
+            let c = self.config.read().await;
+            c.global.latency_check_interval_secs
+        };
         let check_timeout = std::time::Duration::from_secs(5);
 
         {
@@ -309,12 +315,15 @@ impl ControlPlane {
         }
 
         info!(
-            "Starting health check loop (interval={}s, timeout={}s)",
+            "Starting health check loop (interval={}s, latency_interval={}s, timeout={}s)",
             interval_secs,
+            latency_interval_secs,
             check_timeout.as_secs()
         );
         let period = Duration::from_secs(interval_secs);
-        self.health_task = Some(alive_set.spawn_health_check_loop(period, check_timeout));
+        let latency_period = Duration::from_secs(latency_interval_secs);
+        self.health_task =
+            Some(alive_set.spawn_health_check_loop(period, latency_period, check_timeout));
     }
 
     async fn prepare_epoch(&mut self, listeners: BoundListeners) -> anyhow::Result<RuntimeEpoch> {
