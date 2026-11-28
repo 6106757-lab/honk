@@ -286,6 +286,8 @@ pub(super) fn parse_section(
         }
     }
 
+    prune_noncompliant_subtag_rules(&mut cfg, diagnostics);
+
     Ok(cfg)
 }
 
@@ -781,6 +783,50 @@ fn parse_dns_conditions(
         conds.push(condition);
     }
     conds
+}
+
+/// Drop non-compliant `subtag()` request rules with a warning instead of
+/// failing the load: before `subtag()` was parsed, such a rule was inert, so
+/// a load that used to succeed must keep succeeding with the rule omitted.
+/// Validation stays a hard-fail backstop for hand-built configs.
+fn prune_noncompliant_subtag_rules(cfg: &mut DnsConfig, diagnostics: &mut ParserDiagnostics<'_>) {
+    // Warnings carry each rule's original 1-based position, so collect the
+    // rejections before removing anything.
+    let rejections: Vec<(usize, &'static str, &'static str, &'static str)> = cfg
+        .routing
+        .request
+        .rules
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            cfg.subtag_rule_rejection(rule)
+                .map(|(code, field, message)| (index, code, field, message))
+        })
+        .collect();
+    if rejections.is_empty() {
+        return;
+    }
+    for &(index, code, field, message) in &rejections {
+        // Built directly, not via `emit`: `emit` stamps the sink's current
+        // entry (the last parsed statement), not this rule's position.
+        let mut warning = DetailedDiagnostic::warning(
+            code,
+            diagnostics.source(),
+            SettingPath::new("dns")
+                .field("routing")
+                .field("request")
+                .field("rules")
+                .index(index + 1)
+                .field(field),
+            SafeValue::Ordinal(index + 1),
+            message,
+        );
+        warning.entry_index = Some(index + 1);
+        diagnostics.output.push(warning);
+    }
+    for &(index, _, _, _) in rejections.iter().rev() {
+        cfg.routing.request.rules.remove(index);
+    }
 }
 
 fn invalid_dns_rule(
