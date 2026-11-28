@@ -548,6 +548,7 @@ fn detour_cycle(
             path.pop();
             return None;
         }
+        path.pop();
         return Some(name.to_string());
     }
     // A node reached by any edge carries whatever its detour names.
@@ -561,6 +562,7 @@ fn detour_cycle(
         } else if let Some(cycle) =
             detour_cycle(nodes, groups, target, path, settled, defer_member_cycles)
         {
+            path.pop();
             return Some(cycle);
         } else {
             settled.insert(name.to_string());
