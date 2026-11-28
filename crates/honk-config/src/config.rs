@@ -471,8 +471,17 @@ fn config_validation_error(
 
 /// Walk one detour chain and report the first name that closes a loop.
 ///
-/// `settled` remembers chains that ended without a cycle, so a detour shared
-/// by several nodes is walked once no matter how many of them name it.
+/// A name escapes when a dial starting there can terminate without
+/// re-entering the chain: a group escapes when any one of its outcomes
+/// escapes (a dial takes exactly one member, nested group, fallback, or
+/// own detour), and a node escapes when it has no detour, names `direct`,
+/// or its detour target escapes.
+///
+/// `settled` remembers names already shown to escape under some path, so a
+/// detour shared by several nodes is walked once no matter how many of them
+/// name it. Reuse can only turn a would-be rejection into a load, never the
+/// reverse; a load it causes is backstopped at dial time by the 4-hop
+/// detour depth cap.
 fn detour_cycle(
     nodes: &[Node],
     groups: &[Group],
@@ -487,33 +496,43 @@ fn detour_cycle(
         return None;
     }
     path.push(name.to_string());
-    // A group reached by any edge carries its members and its detour, so
-    // the chain continues through them exactly as it would through a
-    // member: a group entered through a nested group or a fallback is
-    // expanded the same way as one named by a detour. Members only a filter
-    // expression names need the resolver, which is where the group breaks
-    // its cycles.
+    // A group's outcomes are alternatives, not hops: a dial through the
+    // group takes exactly one of them, so the group traps a dial only when
+    // every outcome is trapped and at least one exists. A member whose
+    // detour names its own group is therefore fine while a sibling member
+    // (or a nested group, fallback, or own detour) escapes the chain.
     if let Some(group) = groups.iter().find(|group| group.name == name) {
+        let mut any_outcome = false;
+        let mut escaped = false;
         for member in group
             .groups
             .iter()
             .chain(group.final_outbound.iter())
             .chain(group.detour.iter())
         {
-            if let Some(cycle) = detour_cycle(nodes, groups, member, path, settled) {
-                return Some(cycle);
+            any_outcome = true;
+            if detour_cycle(nodes, groups, member, path, settled).is_none() {
+                escaped = true;
+                break;
             }
         }
-        for member in &group.nodes {
-            if let Some(node) = nodes.iter().find(|node| node.id == *member)
-                && let Some(cycle) = detour_cycle(nodes, groups, &node.name, path, settled)
-            {
-                return Some(cycle);
+        if !escaped {
+            for member in &group.nodes {
+                if let Some(node) = nodes.iter().find(|node| node.id == *member) {
+                    any_outcome = true;
+                    if detour_cycle(nodes, groups, &node.name, path, settled).is_none() {
+                        escaped = true;
+                        break;
+                    }
+                }
             }
         }
-        settled.insert(name.to_string());
-        path.pop();
-        return None;
+        if escaped || !any_outcome {
+            settled.insert(name.to_string());
+            path.pop();
+            return None;
+        }
+        return Some(name.to_string());
     }
     // A node reached by any edge carries whatever its detour names.
     let target = nodes
