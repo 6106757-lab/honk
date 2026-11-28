@@ -476,7 +476,8 @@ fn parse_target<'a>(
 }
 
 /// Whether `name` can be an alias target. A last label of digits only is a
-/// mistyped IPv4 address, not a name.
+/// mistyped IPv4 address, not a name, as is a dotted-quad shape whose last
+/// label carries letter contamination.
 fn is_hostname(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
@@ -489,6 +490,33 @@ fn is_hostname(name: &str) -> bool {
             .rsplit('.')
             .next()
             .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+        && !is_ipv4_shaped(name)
+}
+
+/// Whether `name` has the shape of a dotted-quad IPv4 address whose last
+/// label carries letter contamination (e.g. `192.0.2.x`, `10.0.0.1a`,
+/// `192.168.0.256a`): exactly four labels, the first three all ASCII
+/// digits, the last label ASCII alphanumeric with at least one ASCII letter.
+/// Such names are mistyped addresses, not hostnames.
+fn is_ipv4_shaped(name: &str) -> bool {
+    let mut labels = name.split('.');
+    for _ in 0..3 {
+        let Some(label) = labels.next() else {
+            return false;
+        };
+        if label.is_empty() || !label.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let Some(last) = labels.next() else {
+        return false;
+    };
+    if labels.next().is_some() {
+        return false;
+    }
+    !last.is_empty()
+        && last.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && last.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 fn normalize_rule_name(value: &str, line: usize) -> io::Result<String> {
