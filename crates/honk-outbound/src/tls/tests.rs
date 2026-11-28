@@ -193,32 +193,25 @@ fn unknown_fingerprint_behaves_like_no_fingerprint() {
             reality_hybrid_first(&node),
             "{fp:?} should keep the hybrid-first default"
         );
-        assert!(
-            reality_key_share_fallback(&node),
-            "{fp:?} should keep the mask-certificate retry allowed"
-        );
     }
 }
 
 /// A recognised stored fingerprint pins the node: it decides the hello and
-/// both REALITY gates.
+/// the first-attempt key shares.
 #[test]
 fn known_fingerprint_pins_the_node() {
     let ios = node_with_fp("ios");
     assert_eq!(fingerprint_for_node(&ios), TlsFingerprint::Ios);
     assert!(!reality_hybrid_first(&ios));
-    assert!(!reality_key_share_fallback(&ios));
 
     let chrome = node_with_fp("chrome");
     assert_eq!(fingerprint_for_node(&chrome), TlsFingerprint::Chrome);
     assert!(reality_hybrid_first(&chrome));
-    assert!(!reality_key_share_fallback(&chrome));
 
-    // Android is the third Chromium-family profile: hybrid-first, gate shut.
+    // Android is the third Chromium-family profile: hybrid-first.
     let android = node_with_fp("android");
     assert_eq!(fingerprint_for_node(&android), TlsFingerprint::Android);
     assert!(reality_hybrid_first(&android));
-    assert!(!reality_key_share_fallback(&android));
 }
 
 #[test]
