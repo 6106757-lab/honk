@@ -1,4 +1,39 @@
 use honk_config::Config;
+use honk_config::diagnostic::{DetailedDiagnostic, Severity};
+use honk_config::dns::{DnsCond, DnsRequestAction, DnsRequestRule, DnsTagMatcher};
+
+fn subtag_config(upstream: &str, rule: &str) -> (Config, Vec<DetailedDiagnostic>) {
+    let mut diagnostics = Vec::new();
+    let config = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+        &format!(
+            "dns {{\n upstream {{\n  providerdoh: 'https://203.0.113.1/dns-query'{upstream}\n }}\n routing {{\n  request {{\n   {rule}\n   fallback: providerdoh\n  }}\n }}\n}}\n"
+        ),
+        &mut diagnostics,
+    )
+    .unwrap();
+    (config, diagnostics)
+}
+
+fn assert_subtag_rule_dropped_with_warning(
+    config: &Config,
+    diagnostics: &[DetailedDiagnostic],
+    code: &str,
+    setting: &str,
+) {
+    assert!(
+        config.dns.routing.request.rules.is_empty(),
+        "non-compliant subtag rule must be dropped: {diagnostics:?}"
+    );
+    config.validate().unwrap();
+    let warnings: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == code)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{code} warning: {diagnostics:?}");
+    assert_eq!(warnings[0].severity, Severity::Warning);
+    assert_eq!(warnings[0].setting.to_string(), setting);
+    assert_eq!(warnings[0].entry_index, Some(1));
+}
 
 fn dns_validation_fixture(name: &str) -> Config {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -279,14 +314,16 @@ fn test_validate_rejects_unknown_quoted_dns_upstream_name() {
 
 #[test]
 fn subtag_rules_need_a_direct_upstream_and_only_qname() {
-    let config = |upstream: &str, rule: &str| {
-        honk_config::parser::parse_dae_config(&format!(
-            "dns {{\n upstream {{\n  providerdoh: 'https://203.0.113.1/dns-query'{upstream}\n }}\n routing {{\n  request {{\n   {rule}\n   fallback: providerdoh\n  }}\n }}\n}}\n"
-        ))
-        .unwrap()
-    };
     let accepted = "subtag(MyAirport) && qname(suffix: private.example) -> providerdoh";
-    config(" -> direct", accepted).validate().unwrap();
+    let (config, diagnostics) = subtag_config(" -> direct", accepted);
+    config.validate().unwrap();
+    assert_eq!(config.dns.routing.request.rules.len(), 1);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.code.starts_with("subtag-dns-")),
+        "compliant rule must not warn: {diagnostics:?}"
+    );
     for (upstream, rule, code, setting) in [
         (
             "",
@@ -325,41 +362,165 @@ fn subtag_rules_need_a_direct_upstream_and_only_qname() {
             "dns.routing.request.rules[1].conditions",
         ),
     ] {
-        let error = config(upstream, rule)
-            .validate_detailed()
-            .expect_err("unsafe subtag rule must fail");
-        assert_eq!(error.diagnostic.code, code, "{upstream:?} {rule:?}");
-        assert_eq!(error.diagnostic.setting.to_string(), setting);
+        let (config, diagnostics) = subtag_config(upstream, rule);
+        assert_subtag_rule_dropped_with_warning(&config, &diagnostics, code, setting);
     }
 }
 
 #[test]
-fn subtag_regexes_are_compiled_by_validation() {
-    let config = |rule: &str| {
-        honk_config::parser::parse_dae_config(&format!(
-            "dns {{\n upstream {{\n  providerdoh: 'https://203.0.113.1/dns-query' -> direct\n }}\n routing {{\n  request {{\n   {rule}\n   fallback: providerdoh\n  }}\n }}\n}}\n"
-        ))
-        .unwrap()
-    };
-    // An invalid regex fails validation now, not at startup/reload.
-    let error = config("subtag(regex:^a{1) -> providerdoh")
+fn subtag_sip_companion_and_reject_warn_and_drop() {
+    for (rule, code, setting) in [
+        (
+            "subtag(MyAirport) && sip(10.0.0.0/8) -> providerdoh",
+            "subtag-dns-condition",
+            "dns.routing.request.rules[1].conditions",
+        ),
+        (
+            "subtag(MyAirport) -> reject",
+            "subtag-dns-action",
+            "dns.routing.request.rules[1].action",
+        ),
+    ] {
+        let (config, diagnostics) = subtag_config(" -> direct", rule);
+        assert_subtag_rule_dropped_with_warning(&config, &diagnostics, code, setting);
+    }
+}
+
+#[test]
+fn subtag_compliant_rules_and_ordinary_rules_are_kept() {
+    let mut diagnostics = Vec::new();
+    let config = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+        "dns {\n upstream {\n  providerdoh: 'https://203.0.113.1/dns-query' -> direct\n  providerproxy: 'https://203.0.113.2/dns-query' -> proxy\n }\n routing {\n  request {\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n   qname(suffix: example.com) -> providerproxy\n   fallback: providerdoh\n  }\n }\n}\n",
+        &mut diagnostics,
+    )
+    .unwrap();
+    config.validate().unwrap();
+    assert_eq!(config.dns.routing.request.rules.len(), 2);
+    assert!(matches!(
+        config.dns.routing.request.rules[0].conditions[0],
+        DnsCond::Subtag { .. }
+    ));
+    // The prune only touches rules containing `subtag()`: an ordinary rule
+    // naming the same non-direct upstream stays.
+    assert_eq!(
+        config.dns.routing.request.rules[1].action,
+        DnsRequestAction::Upstream("providerproxy".into())
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.code.starts_with("subtag-dns-")),
+        "kept rules must not warn: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn subtag_warnings_use_original_rule_positions() {
+    let mut diagnostics = Vec::new();
+    let config = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+        "dns {\n upstream {\n  providerdoh: 'https://203.0.113.1/dns-query' -> direct\n }\n routing {\n  request {\n   subtag(MyAirport) && qtype(aaaa) -> providerdoh\n   subtag(MyAirport) -> reject\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n   fallback: providerdoh\n  }\n }\n}\n",
+        &mut diagnostics,
+    )
+    .unwrap();
+    config.validate().unwrap();
+    assert_eq!(config.dns.routing.request.rules.len(), 1);
+    assert!(matches!(
+        config.dns.routing.request.rules[0].conditions[0],
+        DnsCond::Subtag { .. }
+    ));
+    let warnings: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code.starts_with("subtag-dns-"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{diagnostics:?}");
+    assert_eq!(warnings[0].code, "subtag-dns-condition");
+    assert_eq!(
+        warnings[0].setting.to_string(),
+        "dns.routing.request.rules[1].conditions"
+    );
+    assert_eq!(warnings[0].entry_index, Some(1));
+    assert_eq!(warnings[1].code, "subtag-dns-action");
+    assert_eq!(
+        warnings[1].setting.to_string(),
+        "dns.routing.request.rules[2].action"
+    );
+    assert_eq!(warnings[1].entry_index, Some(2));
+}
+
+#[test]
+fn subtag_validation_still_rejects_hand_built_rules() {
+    // The parser drops non-compliant rules, but validation still guards
+    // configs built without it.
+    let (mut config, _) = subtag_config(
+        " -> direct",
+        "subtag(MyAirport) && qname(suffix: private.example) -> providerdoh",
+    );
+    config.dns.routing.request.rules.push(DnsRequestRule {
+        conditions: vec![
+            DnsCond::Subtag {
+                not: false,
+                tags: vec![DnsTagMatcher::Exact("MyAirport".into())],
+            },
+            DnsCond::Qtype {
+                not: false,
+                types: vec![28],
+            },
+        ],
+        action: DnsRequestAction::Upstream("providerdoh".into()),
+    });
+    let error = config
         .validate_detailed()
-        .expect_err("invalid subtag regex must fail validation");
+        .expect_err("hand-built non-compliant subtag rule must fail validation");
+    assert_eq!(error.diagnostic.code, "subtag-dns-condition");
+    assert_eq!(
+        error.diagnostic.setting.to_string(),
+        "dns.routing.request.rules[2].conditions"
+    );
+    assert_eq!(error.diagnostic.entry_index, Some(2));
+    config.dns.routing.request.rules[1] = DnsRequestRule {
+        conditions: vec![DnsCond::Subtag {
+            not: false,
+            tags: vec![DnsTagMatcher::Regex("^a{1".into())],
+        }],
+        action: DnsRequestAction::Upstream("providerdoh".into()),
+    };
+    let error = config
+        .validate_detailed()
+        .expect_err("hand-built invalid subtag regex must fail validation");
     assert_eq!(error.diagnostic.code, "subtag-dns-regex");
     assert_eq!(
         error.diagnostic.setting.to_string(),
-        "dns.routing.request.rules[1].conditions"
+        "dns.routing.request.rules[2].conditions"
+    );
+    assert_eq!(error.diagnostic.entry_index, Some(2));
+}
+
+#[test]
+fn subtag_invalid_regex_warns_and_drops_at_parse() {
+    // An invalid regex warns and drops the rule at parse time; the load succeeds.
+    let (config, diagnostics) = subtag_config(" -> direct", "subtag(regex:^a{1) -> providerdoh");
+    assert_subtag_rule_dropped_with_warning(
+        &config,
+        &diagnostics,
+        "subtag-dns-regex",
+        "dns.routing.request.rules[1].conditions",
     );
     // Controls: a valid regex and non-regex tags validate fine.
-    config("subtag(regex:^a{1,2}$) -> providerdoh")
-        .validate()
-        .unwrap();
-    config("subtag(keyword:foo) -> providerdoh")
-        .validate()
-        .unwrap();
-    config("subtag(MyAirport) -> providerdoh")
-        .validate()
-        .unwrap();
+    for rule in [
+        "subtag(regex:^a{1,2}$) -> providerdoh",
+        "subtag(keyword:foo) -> providerdoh",
+        "subtag(MyAirport) -> providerdoh",
+    ] {
+        let (config, diagnostics) = subtag_config(" -> direct", rule);
+        config.validate().unwrap();
+        assert_eq!(config.dns.routing.request.rules.len(), 1);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.code.starts_with("subtag-dns-")),
+            "{rule}: {diagnostics:?}"
+        );
+    }
 }
 
 #[test]

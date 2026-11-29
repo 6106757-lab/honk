@@ -1,6 +1,6 @@
 use super::{
-    DnsCond, DnsConfig, DnsDomainMatcher, DnsRequestAction, DnsResponseAction, DnsTagMatcher,
-    RequestSource,
+    DnsCond, DnsConfig, DnsDomainMatcher, DnsRequestAction, DnsRequestRule, DnsResponseAction,
+    DnsTagMatcher, RequestSource,
 };
 use crate::diagnostic::{SettingPath, SourceRef};
 use crate::error::{DetailedConfigError, ErrorCategory};
@@ -180,6 +180,89 @@ impl DnsConfig {
         Ok(())
     }
 
+    /// First non-compliance of a `subtag()` rule, if any: (code, setting field, message).
+    ///
+    /// Shared by validation, which hard-fails hand-built configs, and the
+    /// parser prune, which warns and drops the rule at load time, so the two
+    /// cannot drift. Evaluation order is condition, then upstream/action,
+    /// then regex. Rules without a `subtag()` condition are always compliant.
+    pub(crate) fn subtag_rule_rejection(
+        &self,
+        rule: &DnsRequestRule,
+    ) -> Option<(&'static str, &'static str, &'static str)> {
+        if !rule
+            .conditions
+            .iter()
+            .any(|condition| matches!(condition, DnsCond::Subtag { .. }))
+        {
+            return None;
+        }
+        if rule.conditions.iter().any(|condition| match condition {
+            DnsCond::Qname { .. } => false,
+            // Built without the parser, an empty tag list, keyword or regex would claim every tag.
+            DnsCond::Subtag { tags, .. } => {
+                tags.is_empty()
+                    || tags.iter().any(|tag| match tag {
+                        DnsTagMatcher::Exact(value)
+                        | DnsTagMatcher::Keyword(value)
+                        | DnsTagMatcher::Regex(value) => value.is_empty(),
+                    })
+            }
+            _ => true,
+        }) {
+            return Some((
+                "subtag-dns-condition",
+                "conditions",
+                "a subtag() DNS rule combines only with qname() and names its tags",
+            ));
+        }
+        match &rule.action {
+            // Every declaration counts: the runtime keeps the last one.
+            DnsRequestAction::Upstream(name) => {
+                if self.upstream.iter().any(|upstream| {
+                    upstream.name == *name
+                        && !upstream
+                            .outbound
+                            .as_deref()
+                            .is_some_and(|outbound| outbound.eq_ignore_ascii_case("direct"))
+                }) {
+                    return Some((
+                        "subtag-dns-upstream-route",
+                        "action",
+                        "a subtag() DNS rule's upstream must be declared `-> direct`",
+                    ));
+                }
+            }
+            DnsRequestAction::AsIs | DnsRequestAction::Reject => {
+                return Some((
+                    "subtag-dns-action",
+                    "action",
+                    "a subtag() DNS rule must select an upstream",
+                ));
+            }
+        }
+        // A subtag regex compiles at router construction; an invalid one is
+        // caught here for hand-built configs and dropped by the parser prune.
+        for condition in rule.conditions.iter() {
+            let DnsCond::Subtag { tags, .. } = condition else {
+                continue;
+            };
+            for tag in tags {
+                let DnsTagMatcher::Regex(value) = tag else {
+                    continue;
+                };
+                if regex::Regex::new(value).is_err() {
+                    return Some((
+                        "subtag-dns-regex",
+                        "conditions",
+                        "a subtag() regex: value is not a valid regular expression",
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// A `subtag()` rule resolves node server hosts on the dial path, so its
     /// upstream must be pinned `-> direct`: an unpinned upstream follows
     /// traffic routing, which may pick a node whose dial needs this lookup.
@@ -188,100 +271,23 @@ impl DnsConfig {
         source: &SourceRef,
     ) -> Result<(), DetailedConfigError> {
         for (index, rule) in self.routing.request.rules.iter().enumerate() {
-            if !rule
-                .conditions
-                .iter()
-                .any(|condition| matches!(condition, DnsCond::Subtag { .. }))
-            {
+            let Some((code, field, message)) = self.subtag_rule_rejection(rule) else {
                 continue;
-            }
-            let rejection = if rule.conditions.iter().any(|condition| match condition {
-                DnsCond::Qname { .. } => false,
-                // Built without the parser, an empty tag list, keyword or regex would claim every tag.
-                DnsCond::Subtag { tags, .. } => {
-                    tags.is_empty()
-                        || tags.iter().any(|tag| match tag {
-                            DnsTagMatcher::Exact(value)
-                            | DnsTagMatcher::Keyword(value)
-                            | DnsTagMatcher::Regex(value) => value.is_empty(),
-                        })
-                }
-                _ => true,
-            }) {
-                Some((
-                    "subtag-dns-condition",
-                    "conditions",
-                    "a subtag() DNS rule combines only with qname() and names its tags",
-                ))
-            } else {
-                match &rule.action {
-                    // Every declaration counts: the runtime keeps the last one.
-                    DnsRequestAction::Upstream(name) => {
-                        self.upstream
-                            .iter()
-                            .any(|upstream| {
-                                upstream.name == *name
-                                    && !upstream.outbound.as_deref().is_some_and(|outbound| {
-                                        outbound.eq_ignore_ascii_case("direct")
-                                    })
-                            })
-                            .then_some((
-                                "subtag-dns-upstream-route",
-                                "action",
-                                "a subtag() DNS rule's upstream must be declared `-> direct`",
-                            ))
-                    }
-                    DnsRequestAction::AsIs | DnsRequestAction::Reject => Some((
-                        "subtag-dns-action",
-                        "action",
-                        "a subtag() DNS rule must select an upstream",
-                    )),
-                }
             };
-            if let Some((code, field, message)) = rejection {
-                let mut error = DetailedConfigError::new(
-                    ErrorCategory::Validation,
-                    code,
-                    source.clone(),
-                    SettingPath::new("dns")
-                        .field("routing")
-                        .field("request")
-                        .field("rules")
-                        .index(index + 1)
-                        .field(field),
-                    message,
-                );
-                error.diagnostic.entry_index = Some(index + 1);
-                return Err(error);
-            }
-            // A subtag regex compiles at router construction; check it here
-            // so an invalid one fails validation instead of startup/reload.
-            for condition in rule.conditions.iter() {
-                let DnsCond::Subtag { tags, .. } = condition else {
-                    continue;
-                };
-                for tag in tags {
-                    let DnsTagMatcher::Regex(value) = tag else {
-                        continue;
-                    };
-                    if regex::Regex::new(value).is_err() {
-                        let mut error = DetailedConfigError::new(
-                            ErrorCategory::Validation,
-                            "subtag-dns-regex",
-                            source.clone(),
-                            SettingPath::new("dns")
-                                .field("routing")
-                                .field("request")
-                                .field("rules")
-                                .index(index + 1)
-                                .field("conditions"),
-                            "a subtag() regex: value is not a valid regular expression",
-                        );
-                        error.diagnostic.entry_index = Some(index + 1);
-                        return Err(error);
-                    }
-                }
-            }
+            let mut error = DetailedConfigError::new(
+                ErrorCategory::Validation,
+                code,
+                source.clone(),
+                SettingPath::new("dns")
+                    .field("routing")
+                    .field("request")
+                    .field("rules")
+                    .index(index + 1)
+                    .field(field),
+                message,
+            );
+            error.diagnostic.entry_index = Some(index + 1);
+            return Err(error);
         }
         Ok(())
     }
