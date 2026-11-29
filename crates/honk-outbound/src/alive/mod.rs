@@ -858,8 +858,9 @@ impl AliveDialerSet {
             }
         }
         for node_id in node_ids {
-            if !self.is_probe_suspended(node_id)
-                || self.needs_idle_recovery(node_id, ProbeDomain::Tcp)
+            if self.is_node_grouped(&node_id)
+                && (!self.is_probe_suspended(node_id)
+                    || self.needs_idle_recovery(node_id, ProbeDomain::Tcp))
             {
                 self.trigger_probe_node_only(node_id);
             }
