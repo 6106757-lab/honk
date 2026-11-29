@@ -104,6 +104,11 @@ async fn resolver_hook_rejection_skips_system_fallback_and_health_penalty() {
     );
     *set.check_url_ips.write() = vec!["192.0.2.1:80".parse().unwrap()];
     set.refresh_check_ips().await;
+    // "Skips system fallback" above names the `resolve_host` layer (a
+    // refused hook never falls back to bootstrap/system resolution); the
+    // cache layer's rule is separate: literals are written, and with no
+    // literals the last-known addresses are kept (see
+    // `check_url_dns_failure_keeps_last_good_addresses`).
     assert_eq!(
         set.check_url_ips.read().as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
@@ -117,6 +122,322 @@ async fn resolver_hook_rejection_skips_system_fallback_and_health_penalty() {
             .expect("ordinary empty hook system fallback")
             .into_iter()
             .any(|address| address.ip().is_loopback())
+    );
+}
+
+#[tokio::test]
+async fn check_url_dns_failure_keeps_last_good_addresses() {
+    let set = AliveDialerSet::new();
+    let good: ResolveHook =
+        Arc::new(|_, _| Box::pin(async { Ok(vec!["1.2.3.4:443".parse::<SocketAddr>().unwrap()]) }));
+    set.set_resolver(good);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+        }),
+        "http://localhost/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    set.refresh_check_ips().await;
+    assert_eq!(
+        set.check_url_ips.read().as_slice(),
+        &["1.2.3.4:443".parse::<SocketAddr>().unwrap()]
+    );
+
+    // A locally refused refresh must not drop the last-known addresses
+    // when the URL carries no literal fallbacks.
+    let rejection: ResolveHook = Arc::new(|_, _| {
+        Box::pin(async { Err(anyhow::Error::new(crate::proxy::PacketRejection::Policy)) })
+    });
+    set.set_resolver(Arc::clone(&rejection));
+    set.refresh_check_ips().await;
+    assert_eq!(
+        set.check_url_ips.read().as_slice(),
+        &["1.2.3.4:443".parse::<SocketAddr>().unwrap()],
+        "refused refresh must keep last-good addresses"
+    );
+
+    // With literal fallbacks the same refusal still writes the literals:
+    // they are the trusted anchors, not resolved answers.
+    let set = AliveDialerSet::new();
+    set.set_resolver(rejection);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+        }),
+        "http://localhost,127.0.0.1".into(),
+        "HEAD".into(),
+    )
+    .await;
+    *set.check_url_ips.write() = vec!["192.0.2.1:80".parse().unwrap()];
+    set.refresh_check_ips().await;
+    assert_eq!(
+        set.check_url_ips.read().as_slice(),
+        &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn health_cycle_with_unresolvable_check_url_records_nothing_and_leaves_state() {
+    // Guard test: a frozen cycle must not invent node evidence. It passes
+    // with or without the cache-retention fix; the retention itself is
+    // pinned by `check_url_dns_failure_keeps_last_good_addresses`.
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
+    set.enable_health_history();
+    set.set_http_probe(
+        Arc::new(ObservationHttpProber),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    assert!(set.probe_node(id(1), Duration::from_millis(200)).await);
+    let observations = set.health_observations(id(1));
+    assert!(
+        !observations.is_empty(),
+        "baseline observation expected before the freeze"
+    );
+    let history_len = set
+        .get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+        .len();
+    assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
+
+    // Switch to an unresolvable host under a refusing resolver so the
+    // address cache drains to empty: this pins the cold-cache freeze path,
+    // not the warm-cache path (where probes keep running on old addresses).
+    let rejection: ResolveHook = Arc::new(|_, _| {
+        Box::pin(async { Err(anyhow::Error::new(crate::proxy::PacketRejection::Policy)) })
+    });
+    set.set_resolver(rejection);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+        }),
+        "http://nonexistent.invalid/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    assert!(
+        set.check_url_ips.read().is_empty(),
+        "cold cache expected before the frozen cycle"
+    );
+
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
+
+    assert_eq!(
+        set.health_observations(id(1)),
+        observations,
+        "a frozen cycle must not add or change observations"
+    );
+    assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
+    assert_eq!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .len(),
+        history_len,
+        "a frozen cycle must not advance probe history"
+    );
+}
+
+#[tokio::test]
+async fn health_cycle_survives_panicking_probe_task() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "panic".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "ok".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Panic),
+            (id(2), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
+        .await;
+    assert!(
+        !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "the surviving node must still be probed after a sibling panics"
+    );
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a panicking probe task must not stop the health loop"
+    );
+    // A second cycle proves the loop is still alive, not just unflagged.
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
+        .await;
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .len()
+            >= 2,
+        "the surviving node must be probed again on the next cycle"
+    );
+}
+
+#[tokio::test]
+async fn external_probe_panic_does_not_stop_health_checks() {
+    let set = Arc::new(AliveDialerSet::new());
+    let first: Result<(), HealthCheckError> = set
+        .run_external_probe(|_| async { panic!("external probe panicked") })
+        .await;
+    assert_eq!(first, Err(HealthCheckError::WorkerFailed));
+    assert_eq!(set.run_external_probe(|_| async { 1 }).await, Ok(1));
+}
+
+#[tokio::test]
+async fn health_cycle_deadline_truncates_hanging_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "fast".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "hang".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+            (id(2), SelectiveBehavior::Hang),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    // Concurrency 2, not 1: the node snapshot comes from a HashMap, so
+    // with concurrency 1 the hanging task could take the only slot first
+    // and the fast node would never run before the deadline.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        set.run_health_check_cycle_concurrent(
+            Duration::from_secs(5),
+            2,
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("a truncated cycle must still return");
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the fast node's result must be kept after truncation"
+    );
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "the hanging node must have no record after truncation"
+    );
+    // Truncation must not poison the loop.
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a truncated cycle must not stop later cycles"
+    );
+}
+
+#[tokio::test]
+async fn sweep_deadline_truncates_hanging_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "fast".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "hang".into(), "127.0.0.1:1".into());
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+            (id(2), SelectiveBehavior::Hang),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        set.run_full_latency_sweep_concurrent(
+            Duration::from_secs(5),
+            2,
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("a truncated sweep must still return");
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the fast node's result must be kept after truncation"
+    );
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "the hanging node must have no record after truncation"
+    );
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a truncated sweep must not stop later cycles"
+    );
+}
+
+#[tokio::test]
+async fn recovery_cycle_deadline_truncates_hanging_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    for (node_id, name) in [(id(1), "fast"), (id(2), "hang")] {
+        set.register_node(node_id, name.into(), "127.0.0.1:1".into());
+        set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
+        let mut states = set.states.write();
+        let state =
+            &mut states.get_mut(&node_id).unwrap()[alive_index(ProbeDomain::Tcp, IpVersion::V4)];
+        state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+        state.cooldown_until = Instant::now();
+    }
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+            (id(2), SelectiveBehavior::Hang),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let history_before = set
+        .get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+        .len();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        set.run_recovery_check_cycle_concurrent(
+            Duration::from_secs(5),
+            2,
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("a truncated recovery cycle must still return");
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the fast node's result must be kept after truncation"
+    );
+    // `report_unavailable_forced` itself writes one failure record per
+    // node while making them due, so the baseline is non-empty: assert the
+    // hanging node gains nothing, not that it has nothing.
+    assert_eq!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .len(),
+        history_before,
+        "the hanging node must gain no record after truncation"
+    );
+    assert!(
+        !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the hanging node must have no success record"
+    );
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a truncated recovery cycle must not stop later cycles"
     );
 }
 
@@ -267,6 +588,7 @@ fn test_network_change_bypasses_backoff_but_requires_fresh_success() {
     let set = AliveDialerSet::new();
     let node_id = id(1);
     set.register_node(node_id, "n1".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[node_id]);
     set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
     {
         let mut states = set.states.write();
@@ -302,6 +624,7 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
         "n2".into(),
         listener.local_addr().unwrap().to_string(),
     );
+    set.sync_grouped_nodes(&[node_id]);
     set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
     {
         let mut states = set.states.write();
@@ -311,10 +634,48 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
         state.cooldown_until = Instant::now();
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
 
     assert!(set.is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+#[tokio::test]
+async fn recovery_cycle_skips_ungrouped_nodes() {
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
+    for node in [id(1), id(2)] {
+        set.report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+        let mut states = set.states.write();
+        let state =
+            &mut states.get_mut(&node).unwrap()[alive_index(ProbeDomain::Tcp, IpVersion::V4)];
+        state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+        state.cooldown_until = Instant::now();
+    }
+
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
+        .await;
+
+    // Probe history cannot tell here: marking a node dead writes a history
+    // entry of its own, so only the prober's calls prove who was re-probed.
+    assert_eq!(
+        calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![id(1)],
+        "only the grouped dead node must be re-probed"
+    );
+    assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
+    assert!(!set.is_alive_for(id(2), ProbeDomain::Tcp, IpVersion::V4));
 }
 
 #[tokio::test]
@@ -322,11 +683,12 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
     let set = Arc::new(AliveDialerSet::new());
     let node_id = id(3);
     set.register_node(node_id, "n3".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[node_id]);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
     set.report_unavailable_forced(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     assert!(!set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
 
     assert!(set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
@@ -339,6 +701,7 @@ async fn test_periodic_cycle_tcp_cooldown_keeps_due_udp_probe() {
         let set = Arc::new(AliveDialerSet::new());
         let node_id = id(4);
         set.register_node(node_id, "n4".into(), "127.0.0.1:1".into());
+        set.sync_grouped_nodes(&[node_id]);
         set.set_http_probe(
             Arc::new(MockHttpProber {
                 result: HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
@@ -358,7 +721,7 @@ async fn test_periodic_cycle_tcp_cooldown_keeps_due_udp_probe() {
             }
         }
 
-        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
             .await;
 
         for (domain, cooling, latency) in [
@@ -416,6 +779,7 @@ async fn test_emergency_probe_keeps_udp_cooldown() {
         Duration::from_secs(3600),
         Duration::from_secs(1),
         1,
+        HEALTH_CYCLE_DEADLINE,
     );
 
     set.trigger_probe(node_id);
@@ -519,6 +883,7 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     // 127.0.0.1:1 refuses connections → a probe records a failure.
     set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
     set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1), id(2)]);
     set.sync_idle_groups(&[idle_reg(
         "g",
         vec![id(1)],
@@ -527,7 +892,8 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     )]);
 
     // n1's group was never active → suspended → cycle never probes it.
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
     assert!(
         set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
@@ -536,15 +902,48 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     assert!(
         !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
-        "ungrouped node must be probed"
+        "non-idle grouped node must be probed"
     );
 
     let _ = set.mark_group_active_slot("g");
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
     assert!(
         !set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
         "active node must be probed"
+    );
+}
+
+#[tokio::test]
+async fn health_cycle_skips_ungrouped_nodes() {
+    let set = std::sync::Arc::new(AliveDialerSet::new());
+    // 127.0.0.1:1 refuses connections → a probe records a failure.
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
+
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
+        .await;
+    assert!(
+        !set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "grouped node must be probed"
+    );
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "ungrouped node must not be probed"
+    );
+
+    // Joining a group makes the same node probed: it was never unprobable.
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
+        .await;
+    assert!(
+        !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "newly grouped node must be probed"
     );
 }
 
@@ -709,6 +1108,137 @@ impl HttpProber for DelayedHttpProber {
     }
 }
 
+/// Dispatches per-node probe behaviour by node id, for tests that need one
+/// node to panic (or hang) while another succeeds in the same cycle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectiveBehavior {
+    Panic,
+    Succeed(Duration),
+    Hang,
+}
+
+struct SelectiveHttpProber {
+    behaviors: std::sync::Mutex<std::collections::HashMap<Uuid, SelectiveBehavior>>,
+}
+
+impl SelectiveHttpProber {
+    fn new(behaviors: [(Uuid, SelectiveBehavior); 2]) -> Self {
+        Self {
+            behaviors: std::sync::Mutex::new(behaviors.into_iter().collect()),
+        }
+    }
+}
+
+impl HttpProber for SelectiveHttpProber {
+    fn probe_http(
+        &self,
+        node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        let behavior = self
+            .behaviors
+            .lock()
+            .unwrap()
+            .get(&node_id)
+            .copied()
+            .unwrap_or(SelectiveBehavior::Succeed(Duration::from_millis(7)));
+        match behavior {
+            SelectiveBehavior::Panic => {
+                Box::pin(async move { panic!("selective probe task panicked") })
+            }
+            SelectiveBehavior::Succeed(latency) => Box::pin(async move {
+                HttpProbeOutcome {
+                    result: HttpProbeResult::WarmSuccess(latency),
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        if addr.is_ipv4() {
+                            IpVersion::V4
+                        } else {
+                            IpVersion::V6
+                        },
+                        Some(latency),
+                        std::time::SystemTime::now(),
+                    )),
+                }
+            }),
+            SelectiveBehavior::Hang => Box::pin(async move {
+                cancel.run(std::future::pending::<()>()).await;
+                HttpProbeResult::Cancelled.into()
+            }),
+        }
+    }
+}
+
+/// Always succeeds and always carries the observation, unlike
+/// [`MockHttpProber`] (whose `From` conversion drops it): the shape the real
+/// `ProxyHttpProber` returns, for tests that assert on recorded observations.
+struct ObservationHttpProber;
+
+impl HttpProber for ObservationHttpProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result: HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
+                observation: Some(HealthObservation::probe(
+                    ProbeDomain::Tcp,
+                    HealthMeasurement::HttpHeaders,
+                    if addr.is_ipv4() {
+                        IpVersion::V4
+                    } else {
+                        IpVersion::V6
+                    },
+                    Some(Duration::from_millis(7)),
+                    std::time::SystemTime::now(),
+                )),
+            }
+        })
+    }
+}
+
+/// Returns a setup failure that still carries an unavailable observation,
+/// the shape the real `ProxyHttpProber` returns for a node that fails
+/// admission (see `invalid_node_runtime_failure_records_unavailable_observation`).
+struct SetupFailureObservationProber;
+
+impl HttpProber for SetupFailureObservationProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result: HttpProbeResult::SetupFailure("invalid node for health probe".into()),
+                observation: Some(HealthObservation::probe(
+                    ProbeDomain::Tcp,
+                    HealthMeasurement::HttpHeaders,
+                    if addr.is_ipv4() {
+                        IpVersion::V4
+                    } else {
+                        IpVersion::V6
+                    },
+                    None,
+                    std::time::SystemTime::now(),
+                )),
+            }
+        })
+    }
+}
+
 #[tokio::test]
 async fn invalid_http_check_url_falls_back_before_probe_cycles() {
     let set = AliveDialerSet::new();
@@ -773,6 +1303,37 @@ async fn warm_http_probe_is_the_only_result_recorded_as_latency() {
             "periodic probe failure must not become a dial-failure strike"
         );
     }
+}
+
+#[tokio::test]
+async fn setup_failure_with_observation_is_recorded() {
+    let set = AliveDialerSet::new();
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.enable_health_history();
+    // Age the node out of the registration grace period so failures count.
+    set.node_registered_at
+        .write()
+        .insert(id(1), Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(SetupFailureObservationProber),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    assert!(!set.probe_node(id(1), Duration::from_millis(200)).await);
+    assert!(
+        set.health_observations(id(1))
+            .iter()
+            .any(|observation| observation.state == HealthState::Unavailable),
+        "a setup failure carrying an observation must be recorded"
+    );
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| !record.success),
+        "a setup failure must still advance the legacy failure count"
+    );
 }
 
 #[tokio::test]
@@ -1206,6 +1767,7 @@ async fn scheduled_udp_probe_does_not_become_an_unregistered_probe() {
     let set = Arc::new(AliveDialerSet::new());
     let node = id(1);
     set.register_node(node, "old".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[node]);
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     set.set_http_probe(
@@ -1221,7 +1783,10 @@ async fn scheduled_udp_probe_does_not_become_an_unregistered_probe() {
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(11))));
     let cycle = tokio::spawn({
         let set = Arc::clone(&set);
-        async move { set.run_health_check_cycle(Duration::from_secs(1)).await }
+        async move {
+            set.run_health_check_cycle(Duration::from_secs(1), HEALTH_CYCLE_DEADLINE)
+                .await
+        }
     });
     started.notified().await;
     set.remove_node(node);
@@ -1528,9 +2093,11 @@ async fn test_tcp_probe_failure_does_not_touch_udp() {
 async fn test_health_cycle_runs_udp_probe_after_tcp() {
     let set = std::sync::Arc::new(AliveDialerSet::new());
     set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
 
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
 
     // The cycle ran both probes: TCP failed (connection refused) and
     // the UDP probe succeeded through the mock.
@@ -2327,6 +2894,72 @@ async fn native_custom_probe_retains_sampled_leaf_and_rejects_old_config() {
     }
 }
 
+/// A fronted group's health-cycle custom-URL probe must not write its direct
+/// measurement into the group's observations — the fronted-group refresh owns
+/// those. The probe itself still runs: its URL liveness is recorded either
+/// way. A front-free group keeps the old behaviour (observation recorded).
+#[tokio::test]
+async fn fronted_group_custom_url_probe_writes_no_group_observation() {
+    for fronted in [false, true] {
+        let set = Arc::new(AliveDialerSet::new());
+        set.enable_health_history();
+        set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+        let url = "http://127.0.0.1/";
+        set.sync_group_check_urls(&[("group".into(), url.into())]);
+        let context = GroupProbeContext {
+            group_id: id(3),
+            member_id: id(4),
+        };
+        set.set_http_probe(Arc::new(ObservationHttpProber), url.into(), "HEAD".into())
+            .await;
+        set.set_url_member_resolver(Some(Arc::new(move |_| {
+            vec![UrlProbeMember {
+                tag: "sub".into(),
+                leaf: id(1),
+                native: Some(context),
+            }]
+        })));
+        if fronted {
+            set.sync_fronted_groups(&["group".to_string()]);
+        }
+        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
+            .await;
+        assert!(
+            set.is_alive_for_url("sub", url),
+            "fronted={fronted}: the custom-URL probe must still run"
+        );
+        let samples = set.group_health_observations(id(3));
+        if fronted {
+            assert!(
+                samples.is_empty(),
+                "fronted group must keep no group observation from the health cycle"
+            );
+        } else {
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].member_id, id(4));
+            assert_eq!(samples[0].node_id, id(1));
+            assert_eq!(
+                samples[0].observation.latency,
+                Some(Duration::from_millis(7))
+            );
+        }
+    }
+}
+
+/// `sync_fronted_groups` replaces the whole set on reload.
+#[test]
+fn test_sync_fronted_groups_replaces() {
+    let set = AliveDialerSet::new();
+    set.sync_fronted_groups(&["a".to_string(), "b".to_string()]);
+    assert!(set.is_group_fronted("a"));
+    assert!(set.is_group_fronted("b"));
+    set.sync_fronted_groups(&["b".to_string()]);
+    assert!(!set.is_group_fronted("a"));
+    assert!(set.is_group_fronted("b"));
+    set.sync_fronted_groups(&[]);
+    assert!(!set.is_group_fronted("b"));
+}
+
 #[test]
 fn native_group_retention_has_a_fixed_slot_bound() {
     let set = AliveDialerSet::new();
@@ -2524,6 +3157,7 @@ async fn health_shutdown_drains_nested_probe_and_stops_loop() {
             Duration::from_secs(3600),
             Duration::from_secs(30),
             1,
+            HEALTH_CYCLE_DEADLINE,
         );
         let (mut peer, _) = listener.accept().await.unwrap();
         set.register_node(id(2), "queued".into(), addr.to_string());
@@ -2984,6 +3618,14 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
     ] {
         set.register_node(node, name.into(), "127.0.0.1:1".into());
     }
+    set.sync_grouped_nodes(&[
+        v4_only,
+        dns_blocked,
+        dead_sib,
+        alive_sib,
+        sel_dead,
+        all_dead,
+    ]);
     set.sync_idle_groups(&[
         idle_reg(
             "g_v4",
@@ -3039,7 +3681,7 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
         }
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
 
     let probed_tcp: Vec<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -3073,7 +3715,7 @@ async fn full_latency_sweep_probes_suspended_nodes() {
     )]);
     assert!(set.is_probe_suspended(node));
 
-    set.run_full_latency_sweep_concurrent(Duration::from_secs(1), 4)
+    set.run_full_latency_sweep_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     assert_eq!(
         calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -3120,6 +3762,7 @@ async fn startup_latency_sweep_probes_suspended_node_before_first_interval() {
         Duration::from_secs(3600),
         Duration::from_secs(1),
         1,
+        HEALTH_CYCLE_DEADLINE,
     );
     let mut recorded = false;
     for _ in 0..50 {
@@ -3169,7 +3812,7 @@ async fn full_health_cycle_skips_suspended_nodes() {
     )]);
     assert!(set.is_probe_suspended(node));
 
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     assert!(
         calls.lock().is_empty(),
@@ -3266,7 +3909,7 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
     )]));
 
     // Periodic cycle probes only the pinned member in its own custom-URL group.
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     assert_eq!(
         calls.lock().as_slice(),
@@ -3290,7 +3933,7 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
 
     // Recovery revives the all-dead (idle_timeout=0) group and the dead pinned
     // member, while skipping the partial-dead idle group and unrelated group.
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     let mut probed: Vec<_> = calls.lock().clone();
     probed.sort();
@@ -3326,6 +3969,9 @@ fn test_notify_network_change_skips_healthy_idle_nodes_and_resets_url_backoff() 
     ] {
         set.register_node(node, name.into(), "127.0.0.1:1".into());
     }
+    let mut grouped = idle_members.clone();
+    grouped.extend([active_node, selected_node, all_dead_node]);
+    set.sync_grouped_nodes(&grouped);
     set.sync_idle_groups(&[
         idle_reg(
             "g_idle",
@@ -3437,6 +4083,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
     set.register_node(sub_leaf, "sub_leaf".into(), "127.0.0.1:1".into());
     set.register_node(DIRECT_NODE_ID, "direct".into(), String::new());
     set.register_node(BLOCK_NODE_ID, "block".into(), String::new());
+    set.sync_grouped_nodes(&[direct_member, sub_leaf]);
 
     let url = "http://127.0.0.1/custom-wake";
     set.sync_idle_groups(&[IdleGroupRegistration {
@@ -3488,6 +4135,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
         Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
+        HEALTH_CYCLE_DEADLINE,
     );
     // Let the loop start so the startup sweep runs; its calls are drained
     // below. The regular ticker's first tick (stagger jitter 0..5s after
@@ -3631,6 +4279,15 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     }
     set.register_node(DIRECT_NODE_ID, "direct".into(), String::new());
     set.register_node(BLOCK_NODE_ID, "block".into(), String::new());
+    set.sync_grouped_nodes(&[
+        tcp_only,
+        udp_dead,
+        v4_dead_v6_alive,
+        v4_alive_v6_dead,
+        zero_proxy,
+        dead_direct,
+        sub_leaf,
+    ]);
 
     set.sync_idle_groups(&[
         // Mixed TCP-only + UDP-capable group: UDP recovery must ignore TCP-only node.
@@ -3700,7 +4357,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     kill_ready(dead_direct, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(dead_direct, ProbeDomain::DataUdp, IpVersion::V4);
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
 
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -3720,7 +4377,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     udp_calls.lock().clear();
     kill_ready(sub_leaf, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(sub_leaf, ProbeDomain::DataUdp, IpVersion::V4);
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
     let probed_udp: HashSet<Uuid> = udp_calls.lock().iter().copied().collect();
@@ -3750,6 +4407,7 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
     ] {
         set.register_node(node, name.into(), "127.0.0.1:1".into());
     }
+    set.sync_grouped_nodes(&[dead_a, dead_b, part_dead, part_alive]);
     let url_dead = "http://127.0.0.1/zero-all-dead";
     let url_partial = "http://127.0.0.1/partial-idle";
     set.sync_idle_groups(&[
@@ -3789,6 +4447,7 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
         Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
+        HEALTH_CYCLE_DEADLINE,
     );
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
@@ -4191,4 +4850,169 @@ fn remove_node_cleans_pinned_url_members_and_stale_markers() {
     assert!(!set.is_url_stale("a", &url));
     assert!(set.pinned_url_members_for("g").is_empty());
     assert!(set.pinned_url_members.read().is_empty());
+}
+
+/// Refuses IPv4 targets locally and succeeds for IPv6 ones, so a probe run
+/// proves the other family still runs after a local refusal.
+struct RefusingHttpProber;
+
+impl HttpProber for RefusingHttpProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            if addr.is_ipv4() {
+                HttpProbeOutcome {
+                    result: HttpProbeResult::LocalRefusal(crate::proxy::PacketRejection::Policy),
+                    observation: None,
+                }
+            } else {
+                let latency = Duration::from_millis(7);
+                HttpProbeOutcome {
+                    result: HttpProbeResult::WarmSuccess(latency),
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        IpVersion::V6,
+                        Some(latency),
+                        std::time::SystemTime::now(),
+                    )),
+                }
+            }
+        })
+    }
+}
+
+/// A local refusal on V4 must not skip the V6 family, and the refused family
+/// must not be charged a failure: a single mis-recorded failure is below the
+/// 3-strike `is_alive_for` threshold, so the test asserts on history and on
+/// three rounds instead.
+#[tokio::test]
+async fn local_refusal_on_v4_does_not_skip_v6() {
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    set.register_node(node, "n1".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(RefusingHttpProber),
+        "http://check.example/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    // Both families in one check URL, so one probe round covers both.
+    *set.check_url_ips.write() = vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()];
+    for _ in 0..3 {
+        assert!(set.probe_node(node, Duration::from_secs(1)).await);
+    }
+    assert!(
+        set.get_probe_history(node, ProbeDomain::Tcp, IpVersion::V6)
+            .iter()
+            .any(|record| record.success),
+        "V6 must still be probed after a V4 local refusal"
+    );
+    assert!(
+        !set.get_probe_history(node, ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| !record.success),
+        "a locally refused family must not be charged a failure"
+    );
+    assert!(set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+/// Custom-URL path, same rule: a refused V4 address must not skip the
+/// remaining V6 address, and repeated refusals must not flip the URL state.
+#[tokio::test]
+async fn local_refusal_on_v4_does_not_skip_v6_custom_url() {
+    let set = AliveDialerSet::new();
+    let node = id(2);
+    set.register_node(node, "n2".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(RefusingHttpProber),
+        "http://check.example/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let url = "http://127.0.0.1/custom";
+    // The custom URL resolves its own addresses; write both families
+    // directly so one round covers both.
+    set.url_check_ips.write().insert(
+        url.to_string(),
+        vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()],
+    );
+    for _ in 0..3 {
+        assert!(
+            set.probe_node_with_url("n2", node, url, Duration::from_secs(1), None)
+                .await,
+            "custom-URL probe must succeed via V6 after a V4 refusal"
+        );
+    }
+    assert!(set.is_alive_for_url("n2", url));
+    assert!(set.get_avg_latency_for_url("n2", url).is_some());
+}
+
+/// Refuses every target locally. Pins the URL-path `refused_only` marker:
+/// when no address succeeds, the marker is the only thing standing between
+/// a local refusal and a recorded failure (the V6-success case in
+/// `local_refusal_on_v4_does_not_skip_v6_custom_url` never reaches it,
+/// because `any_ok` guards the failure record on its own).
+struct AllRefusingHttpProber;
+
+impl HttpProber for AllRefusingHttpProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        _addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result: HttpProbeResult::LocalRefusal(crate::proxy::PacketRejection::Policy),
+                observation: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn all_refused_custom_url_records_no_failure() {
+    let set = AliveDialerSet::new();
+    let node = id(3);
+    set.register_node(node, "n3".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(AllRefusingHttpProber),
+        "http://check.example/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let url = "http://127.0.0.1/custom";
+    set.url_check_ips.write().insert(
+        url.to_string(),
+        vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()],
+    );
+    for _ in 0..3 {
+        assert!(
+            !set.probe_node_with_url("n3", node, url, Duration::from_secs(1), None)
+                .await,
+            "an all-refused probe still reports failure to its caller"
+        );
+    }
+    // Three rounds of pure local refusal must not flip the URL state: no
+    // failure was ever recorded for the member.
+    assert!(set.is_alive_for_url("n3", url));
+    assert!(!set.has_url_state("n3", url));
 }

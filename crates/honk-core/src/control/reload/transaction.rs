@@ -529,6 +529,7 @@ impl ControlPlane {
         let new_outbound_id_map = build_outbound_id_map(&new_config);
         let idle_groups = idle_group_registrations(&new_config);
         let check_urls = group_check_url_registrations(&new_config);
+        let fronted_groups = fronted_group_names(&new_config);
         let bootstrap = new_config.global.bootstrap_resolver.clone();
         let direct_target = super::direct_check_addr(&bootstrap);
         let bootstrap_resolver = honk_outbound::bootstrap::BootstrapResolver::parse(&bootstrap);
@@ -758,6 +759,7 @@ impl ControlPlane {
                     &new_group_manager,
                     &idle_groups,
                     &check_urls,
+                    &fronted_groups,
                 );
                 // Commit point for runtime reuse: only now, with the successor
                 // published, does the old generation record the transfer and

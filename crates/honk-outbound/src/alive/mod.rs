@@ -97,6 +97,12 @@ const RECOVERY_SUCCESSES_NEEDED: u32 = 2;
 /// from being immediately marked dead before the first probe completes.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(60);
 
+/// Total deadline for one health-check, recovery, or latency-sweep cycle.
+/// A normal cycle finishes in 10-30s at gateway scale; only a cycle full
+/// of black-holed targets approaches this, and truncating it beats starving
+/// the other ticks for twenty minutes.
+pub const HEALTH_CYCLE_DEADLINE: Duration = Duration::from_secs(300);
+
 /// Cooldown between emergency probes to protect the health check pool.
 /// Matches Go's 2-second cooldown for NotifyCheckTcp/NotifyCheckDnsUdp.
 const EMERGENCY_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
@@ -460,6 +466,15 @@ pub struct AliveDialerSet {
     /// each probe cycle through `url_member_resolver` — sub-group picks
     /// change over time, a static list would go stale.
     group_check_urls: RwLock<HashMap<String, String>>,
+    /// Groups whose flows ride a front (`detour:` of their own or inherited):
+    /// the health cycle still probes their members, but must not write the
+    /// direct measurement into their group observations — the fronted-group
+    /// refresh owns those. Synced from config on bootstrap and every reload.
+    fronted_groups: RwLock<HashSet<String>>,
+    /// Nodes that belong to at least one group: the health check only
+    /// probes these, while the latency sweep covers every registered node.
+    /// Synced from config on bootstrap and every reload.
+    grouped_nodes: RwLock<HashSet<Uuid>>,
     /// Resolves a group's member tags to `(tag, current leaf node)` pairs
     /// for custom-URL probing (installed by honk-core via the group
     /// manager; direct members map to themselves).
@@ -545,6 +560,8 @@ impl AliveDialerSet {
             pending_url_group_wakes: Mutex::new(HashSet::new()),
             url_group_wake_notify: tokio::sync::Notify::new(),
             group_check_urls: RwLock::new(HashMap::new()),
+            fronted_groups: RwLock::new(HashSet::new()),
+            grouped_nodes: RwLock::new(HashSet::new()),
             url_member_resolver: RwLock::new(None),
             url_states: RwLock::new(HashMap::new()),
             url_collections: RwLock::new(HashMap::new()),
@@ -578,7 +595,12 @@ impl AliveDialerSet {
         *self.http_prober.write() = Some(prober);
 
         let Ok(target) = honk_config::check::decode_health_http_target(&check_url) else {
-            tracing::warn!("Invalid health check URL; falling back to TCP probe");
+            // An empty URL is a deliberate "no global check URL" choice, not
+            // a misconfiguration; only a non-empty value that fails to parse
+            // deserves a warning.
+            if !check_url.is_empty() {
+                tracing::warn!("Invalid health check URL; falling back to TCP probe");
+            }
             *self.check_url.write() = String::new();
             self.check_url_ips.write().clear();
             return;
@@ -677,8 +699,30 @@ impl AliveDialerSet {
             let ips = match self.resolve_host(target.host(), port).await {
                 Ok(addrs) => Self::merge_check_addrs(addrs, &check_url, port),
                 Err(_) => {
-                    *self.check_url_ips.write() =
-                        Self::merge_check_addrs(Vec::new(), &check_url, port);
+                    // A local refusal is not evidence the addresses went
+                    // bad: keep the last-known addresses unless the URL
+                    // carries literal fallbacks (trusted anchors), which
+                    // still take over.
+                    let literals = Self::merge_check_addrs(Vec::new(), &check_url, port);
+                    if literals.is_empty() {
+                        if self.check_url_ips.read().is_empty() {
+                            tracing::warn!(
+                                "Health check URL resolution failed for '{}'; no addresses available, health probes will skip this cycle",
+                                target.host()
+                            );
+                        } else {
+                            tracing::warn!(
+                                "Health check URL resolution failed for '{}'; keeping last-known addresses",
+                                target.host()
+                            );
+                        }
+                        return;
+                    }
+                    tracing::warn!(
+                        "Health check URL resolution failed for '{}'; falling back to literal addresses",
+                        target.host()
+                    );
+                    *self.check_url_ips.write() = literals;
                     return;
                 }
             };
@@ -847,8 +891,9 @@ impl AliveDialerSet {
             }
         }
         for node_id in node_ids {
-            if !self.is_probe_suspended(node_id)
-                || self.needs_idle_recovery(node_id, ProbeDomain::Tcp)
+            if self.is_node_grouped(&node_id)
+                && (!self.is_probe_suspended(node_id)
+                    || self.needs_idle_recovery(node_id, ProbeDomain::Tcp))
             {
                 self.trigger_probe_node_only(node_id);
             }

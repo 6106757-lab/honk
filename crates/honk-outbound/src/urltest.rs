@@ -738,8 +738,10 @@ async fn urltest_group_impl(
     while let Some(res) = join_set.join_next().await {
         if let Ok(pair) = res {
             results.push(pair);
-        } else {
-            cancel.report_cleanup_failure();
+        } else if res.unwrap_err().is_panic() {
+            // A panicking member must not fail the shared health mode: the
+            // member is simply missing from this round's results.
+            tracing::error!("group probe member task panicked; continuing without it");
         }
     }
     let order: std::collections::HashMap<&str, usize> = members

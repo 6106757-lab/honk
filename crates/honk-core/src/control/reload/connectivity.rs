@@ -48,40 +48,52 @@ pub(in crate::control) fn groups_by_name(
     config.groups.iter().map(|g| (g.name.as_str(), g)).collect()
 }
 
-/// Nodes reachable through group membership or explicit finals are probed
-/// for alive display and recovery, including Selector leaves. Ungrouped
-/// nodes are skipped unless no reachable leaves exist.
+/// Nodes reachable through group membership or explicit finals, excluding
+/// the built-in direct/block nodes: the input to
+/// [`AliveDialerSet::sync_grouped_nodes`]. The health check only probes
+/// these; the latency sweep covers every registered node.
+pub(in crate::control) fn grouped_node_ids(config: &Config) -> Vec<uuid::Uuid> {
+    let by_name = groups_by_name(config);
+    let mut ids = std::collections::BTreeSet::new();
+    for group in &config.groups {
+        collect_group_leaf_ids(group, config, &by_name, 0, &mut Vec::new(), &mut ids);
+    }
+    ids.into_iter()
+        .filter(|id| {
+            *id != honk_config::config::DIRECT_NODE_ID && *id != honk_config::config::BLOCK_NODE_ID
+        })
+        .collect()
+}
+
+/// Every configured node except the built-in direct/block nodes registers
+/// for health checks: the latency sweep is what keeps every panel node
+/// covered, so registration must not depend on group membership. The
+/// health-check cycle skips ungrouped nodes separately.
 /// Returns `(NodeId, node name, address)` triples.
 pub(in crate::control) fn health_check_targets(
     config: &Config,
 ) -> Vec<(uuid::Uuid, String, String)> {
-    let by_name = groups_by_name(config);
-    let group_node_ids: std::collections::BTreeSet<uuid::Uuid> = config
-        .groups
-        .iter()
-        .flat_map(|g| {
-            let mut ids = std::collections::BTreeSet::new();
-            collect_group_leaf_ids(g, config, &by_name, 0, &mut Vec::new(), &mut ids);
-            ids
-        })
-        .collect();
     config
         .nodes
         .iter()
-        .filter(|n| group_node_ids.is_empty() || group_node_ids.contains(&n.id))
+        .filter(|n| {
+            n.id != honk_config::config::DIRECT_NODE_ID
+                && n.id != honk_config::config::BLOCK_NODE_ID
+        })
         .map(|n| (n.id, n.name.clone(), n.address.clone()))
         .collect()
 }
 
-/// Synchronize alive-set health-check registrations with the config's
-/// group membership: register nodes that are new or whose name/address
-/// changed, remove nodes that left the checked set. Unchanged
-/// registrations keep their probe state and grace period. Returns
-/// `(added, removed)` counts.
+/// Synchronize alive-set health-check registrations with the config:
+/// register nodes that are new or whose name/address changed, remove nodes
+/// that left the config. Unchanged registrations keep their probe state and
+/// grace period. The grouped-node set is published from the same snapshot.
+/// Returns `(added, removed)` counts.
 pub(in crate::control) fn sync_health_check_nodes(
     alive_set: &AliveDialerSet,
     config: &Config,
 ) -> (usize, usize) {
+    alive_set.sync_grouped_nodes(&grouped_node_ids(config));
     let desired: std::collections::HashMap<uuid::Uuid, (String, String)> =
         health_check_targets(config)
             .into_iter()
@@ -226,6 +238,19 @@ pub(in crate::control) fn group_check_url_registrations(config: &Config) -> Vec<
         .collect()
 }
 
+/// Build the names of groups whose flows ride a front — the input to
+/// [`AliveDialerSet::sync_fronted_groups`]. A group counts when it names a
+/// `detour:` of its own (including `direct`) or inherits one from a nested
+/// group, the same predicate the fronted-group refresh uses.
+pub(in crate::control) fn fronted_group_names(config: &Config) -> Vec<String> {
+    config
+        .groups
+        .iter()
+        .filter(|group| crate::control::node_detour::group_has_detour(config, &group.name))
+        .map(|group| group.name.clone())
+        .collect()
+}
+
 /// Publish idle-group membership, custom `check_url` targets, and fixed probe
 /// selections under the caller's publication guards. Call `wake()` on the
 /// returned token only after dropping those guards.
@@ -234,9 +259,11 @@ pub(in crate::control) fn publish_group_probe_state(
     group_manager: &GroupManager,
     idle_groups: &[honk_outbound::alive::IdleGroupRegistration],
     check_urls: &[(String, String)],
+    fronted_groups: &[String],
 ) -> honk_outbound::group::SelectedProbeWake {
     alive_set.sync_idle_groups(idle_groups);
     alive_set.sync_group_check_urls(check_urls);
+    alive_set.sync_fronted_groups(fronted_groups);
     group_manager.stage_selected_probe_wake()
 }
 
@@ -408,8 +435,8 @@ impl ControlPlane {
     /// name (choices whose group or selected node vanished are dropped);
     /// choices kept in the state db survive because every change is persisted
     /// at set time, so no restore runs here. The alive set's
-    /// health-check registrations and group idle-probe table are refreshed to
-    /// match the new group membership, and the node → eBPF outbound id map
+    /// health-check registrations and group idle-probe table are refreshed
+    /// from the new config, and the node → eBPF outbound id map
     /// (`outbound_id_map`, already refreshed by the reload path) is built
     /// from the same config, keeping the two consistent.
     pub async fn reload_group_manager(&self) {
@@ -443,18 +470,24 @@ impl ControlPlane {
                 db_cb.save_network_selector(group, network, member);
             })));
         }
-        // Refresh health-check registrations and the group idle-probe table to
-        // match the new group membership. The idle probe state is published
+        // Refresh health-check registrations and the group idle-probe table
+        // from the new config. The idle probe state is published
         // atomically under the manager guard; the deferred wake runs after it.
         let config = self.config.read().await;
         let (added, removed) = sync_health_check_nodes(&self.alive_set, &config);
         let idle_groups = idle_group_registrations(&config);
         let check_urls = group_check_url_registrations(&config);
+        let fronted_groups = fronted_group_names(&config);
         let probe_wake = {
             let mut group_manager = self.group_manager.write();
             new_gm.publish_score_membership();
-            let probe_wake =
-                publish_group_probe_state(&self.alive_set, &new_gm, &idle_groups, &check_urls);
+            let probe_wake = publish_group_probe_state(
+                &self.alive_set,
+                &new_gm,
+                &idle_groups,
+                &check_urls,
+                &fronted_groups,
+            );
             *group_manager = Arc::new(new_gm);
             probe_wake
         };
@@ -464,6 +497,41 @@ impl ControlPlane {
             config.groups.len(),
             added,
             removed,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(name: &str, detour: Option<&str>, groups: &[&str]) -> Group {
+        Group {
+            name: name.into(),
+            detour: detour.map(str::to_string),
+            groups: groups.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fronted_group_names_covers_explicit_direct_and_inherited() {
+        let mut config = Config::default();
+        config
+            .groups
+            .push(group("fronted", Some("some-front"), &[]));
+        config.groups.push(group("plain", None, &[]));
+        config.groups.push(group("direct", Some("direct"), &[]));
+        config.groups.push(group("inner", Some("some-front"), &[]));
+        config.groups.push(group("outer", None, &["inner"]));
+        assert_eq!(
+            fronted_group_names(&config),
+            vec![
+                "fronted".to_string(),
+                "direct".to_string(),
+                "inner".to_string(),
+                "outer".to_string(),
+            ]
         );
     }
 }

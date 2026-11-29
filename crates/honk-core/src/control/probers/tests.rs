@@ -1,8 +1,12 @@
 use super::http::ProxyHttpProber;
 use super::*;
 use crate::control::tests::support::{UdpTestHandler, UdpTestMode, udp_test_node};
-use honk_outbound::alive::{HttpProbeResult, HttpProber, UdpProber};
-use honk_outbound::proxy::{ProtocolEntry, ProxyStream, TcpOutbound};
+use honk_outbound::alive::{
+    HealthMeasurement, HealthState, HealthWarmth, HttpProbeResult, HttpProber, UdpProber,
+};
+use honk_outbound::proxy::{
+    ProtocolEntry, ProxyStream, TcpOutbound, WarmRequirement, WarmableOutbound,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct LoopbackOutbound;
@@ -399,6 +403,60 @@ async fn c27_http_rejects_invalid_nodes_before_dial() {
             captured.lock().unwrap().is_none(),
             "invalid node reached TCP dial"
         );
+    }
+}
+
+#[tokio::test]
+async fn invalid_node_runtime_failure_records_unavailable_observation() {
+    for node in invalid_probe_nodes() {
+        let original = udp_test_node();
+        let generation = Arc::new(parking_lot::RwLock::new(Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[original]).unwrap(),
+        )));
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let mut registry = ProxyRegistry::new();
+        registry.register(honk_outbound::proxy::ProtocolEntry::new(
+            node.protocol(),
+            Arc::new(UdpTestHandler {
+                mode: UdpTestMode::TcpCaptureTarget(captured.clone()),
+            }),
+        ));
+        let config = Config {
+            nodes: vec![node.clone()],
+            ..Config::default()
+        };
+        let manager = Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+            &[],
+            &[],
+        ))));
+        let prober = ProxyHttpProber::new(
+            Arc::new(RwLock::new(Arc::new(config))),
+            Arc::new(registry),
+            generation,
+            "HEAD".into(),
+            manager,
+        );
+        let result = prober
+            .probe_http(
+                node.id,
+                "127.0.0.1:9".parse().unwrap(),
+                "http://127.0.0.1:9/",
+                Duration::from_millis(50),
+                honk_outbound::alive::ProbeCancellation::default(),
+            )
+            .await;
+        assert!(matches!(result.result, HttpProbeResult::SetupFailure(_)));
+        assert!(
+            captured.lock().unwrap().is_none(),
+            "invalid node reached TCP dial"
+        );
+        let observation = result
+            .observation
+            .expect("invalid node must carry an unavailable observation");
+        assert_eq!(observation.state, HealthState::Unavailable);
+        assert_eq!(observation.measurement, HealthMeasurement::HttpHeaders);
+        assert_eq!(observation.warmth, HealthWarmth::Unknown);
+        assert_eq!(observation.latency, None);
     }
 }
 
@@ -1096,4 +1154,75 @@ async fn http_probe_without_detour_ignores_down_front() {
         matches!(result, HttpProbeResult::WarmSuccess(_)),
         "unbound probe must still dial direct, got {result:?}"
     );
+}
+
+/// A warmable handler that always fails the dial phase, standing in for an
+/// unreachable node's AnyTLS session establishment.
+struct RejectingWarmable;
+
+#[async_trait::async_trait]
+impl WarmableOutbound for RejectingWarmable {
+    async fn warm(
+        &self,
+        _runtime: Arc<honk_outbound::runtime::NodeRuntime>,
+        _connect_timeout: Duration,
+        _requirement: WarmRequirement,
+    ) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("warm rejected"))
+    }
+}
+
+#[tokio::test]
+async fn warmup_failure_records_unavailable_observation() {
+    // AnyTLS warms its session pool for every Session probe (pooled
+    // supports_warm), so the stub warmable is actually invoked; a Socks5
+    // node would skip warmup entirely and never reach this branch.
+    let mut node = Node {
+        name: "warmup-fail-anytls".into(),
+        address: "127.0.0.1:1".into(),
+        host: "127.0.0.1".into(),
+        port: 1,
+        outbound: honk_config::node::OutboundConfig::from_protocol(NodeProtocol::AnyTLS),
+        ..Node::default()
+    };
+    node.id = node.derive_id();
+    let config = Config {
+        nodes: vec![node.clone()],
+        ..Default::default()
+    };
+    let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, Arc::new(LoopbackOutbound))
+            .with_warmable(Arc::new(RejectingWarmable)),
+    );
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let prober = ProxyHttpProber::new(
+        Arc::new(RwLock::new(Arc::new(config))),
+        Arc::new(registry),
+        Arc::new(parking_lot::RwLock::new(generation)),
+        "HEAD".into(),
+        Arc::new(parking_lot::RwLock::new(Arc::clone(&manager))),
+    );
+    let outcome = prober
+        .probe_http(
+            node.id,
+            "127.0.0.1:80".parse().unwrap(),
+            "http://127.0.0.1/",
+            Duration::from_secs(2),
+            Default::default(),
+        )
+        .await;
+    assert!(
+        matches!(outcome.result, HttpProbeResult::SetupFailure(_)),
+        "warmup failure must surface as SetupFailure, got {:?}",
+        outcome.result
+    );
+    let observation = outcome
+        .observation
+        .expect("warmup failure must carry an unavailable observation");
+    assert_eq!(observation.state, HealthState::Unavailable);
+    assert_eq!(observation.warmth, HealthWarmth::Unknown);
+    assert!(observation.latency.is_none());
 }

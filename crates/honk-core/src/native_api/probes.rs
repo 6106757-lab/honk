@@ -585,7 +585,7 @@ pub(crate) async fn run_front_group_refresh(state: &Arc<NativeState>, stop: watc
             kind: Kind::Http,
             transport: vec![Transport::Tcp],
             ip_version: RequestedFamily::Any,
-            warmth: Warmth::Cold,
+            warmth: Warmth::Warm,
             members: None,
         };
         if planning::validate(&request).is_err() {

@@ -219,6 +219,36 @@ impl ControlPlane {
         })
     }
 
+    /// Install the HTTP prober even when no global check URL is configured:
+    /// group custom-URL probes need it, while the global path still falls
+    /// back to TCP connect when the URL is empty.
+    pub(in crate::control) async fn install_http_prober(&self) {
+        let (check_url, check_method) = {
+            let c = self.config.read().await;
+            (
+                c.global.tcp_check_url.first().cloned().unwrap_or_default(),
+                if c.global.tcp_check_http_method.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    c.global.tcp_check_http_method.clone()
+                },
+            )
+        };
+        let prober = Arc::new(super::probers::http::ProxyHttpProber::new(
+            self.config.clone(),
+            self.proxy_registry.clone(),
+            self.runtime_registry.clone(),
+            check_method.clone(),
+            self.group_manager.clone(),
+        ));
+        self.alive_set
+            .set_http_probe(prober, check_url.clone(), check_method)
+            .await;
+        if check_url.is_empty() {
+            info!("HTTP health check disabled (no tcp_check_url configured), using TCP connect");
+        }
+    }
+
     async fn configure_health_loop(&mut self) {
         let alive_set = self.alive_set.clone();
         let interval_secs = {
@@ -240,31 +270,7 @@ impl ControlPlane {
         }
 
         // Configure HTTP-based health checks from config (Go: TcpCheckOption).
-        {
-            let c = self.config.read().await;
-            let check_url = c.global.tcp_check_url.first().cloned().unwrap_or_default();
-            let check_method = if c.global.tcp_check_http_method.is_empty() {
-                "HEAD".to_string()
-            } else {
-                c.global.tcp_check_http_method.clone()
-            };
-            if !check_url.is_empty() {
-                let prober = Arc::new(super::probers::http::ProxyHttpProber::new(
-                    self.config.clone(),
-                    self.proxy_registry.clone(),
-                    self.runtime_registry.clone(),
-                    check_method.clone(),
-                    self.group_manager.clone(),
-                ));
-                alive_set
-                    .set_http_probe(prober, check_url, check_method)
-                    .await;
-            } else {
-                info!(
-                    "HTTP health check disabled (no tcp_check_url configured), using TCP connect"
-                );
-            }
-        }
+        self.install_http_prober().await;
 
         // Configure UDP health checks (Go: UdpCheckOption): each probe
         // cycle sends one DNS query through the node's own UDP data
@@ -322,8 +328,12 @@ impl ControlPlane {
         );
         let period = Duration::from_secs(interval_secs);
         let latency_period = Duration::from_secs(latency_interval_secs);
-        self.health_task =
-            Some(alive_set.spawn_health_check_loop(period, latency_period, check_timeout));
+        self.health_task = Some(alive_set.spawn_health_check_loop(
+            period,
+            latency_period,
+            check_timeout,
+            honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
+        ));
     }
 
     async fn prepare_epoch(&mut self, listeners: BoundListeners) -> anyhow::Result<RuntimeEpoch> {

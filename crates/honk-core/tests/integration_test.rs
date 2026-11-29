@@ -364,7 +364,8 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         // The new group is selectable right after the reload.
         assert_eq!(gm.select_node("extra").map(|n| n.name.as_str()), Some("c"));
     }
-    // Health-check registrations follow the new membership.
+    // Health-check registrations cover every configured node; shrinking a
+    // group no longer unregisters its former members.
     let registered = cp.alive_set().registered_nodes();
     assert!(registered.contains_key(&a.id));
     assert!(registered.contains_key(&b.id));
@@ -374,7 +375,7 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
     assert!(cp.alive_set().is_group_idle("ut"));
 
     // v3: "proxy" shrinks to a only; "extra" and "ut" removed — the
-    // stale choice for "b" and the old registrations disappear.
+    // stale choice for "b" and the old idle registrations disappear.
     let config_v3 = Config {
         nodes: vec![a.clone(), b.clone(), c.clone()],
         groups: vec![selector("proxy", &[&a])],
@@ -394,8 +395,8 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
     }
     let registered = cp.alive_set().registered_nodes();
     assert!(registered.contains_key(&a.id));
-    assert!(!registered.contains_key(&b.id));
-    assert!(!registered.contains_key(&c.id));
+    assert!(registered.contains_key(&b.id));
+    assert!(registered.contains_key(&c.id));
     // Removed URLTest groups are no longer registered (never idle).
     assert!(!cp.alive_set().is_group_idle("ut"));
 }
