@@ -688,8 +688,30 @@ impl AliveDialerSet {
             let ips = match self.resolve_host(target.host(), port).await {
                 Ok(addrs) => Self::merge_check_addrs(addrs, &check_url, port),
                 Err(_) => {
-                    *self.check_url_ips.write() =
-                        Self::merge_check_addrs(Vec::new(), &check_url, port);
+                    // A local refusal is not evidence the addresses went
+                    // bad: keep the last-known addresses unless the URL
+                    // carries literal fallbacks (trusted anchors), which
+                    // still take over.
+                    let literals = Self::merge_check_addrs(Vec::new(), &check_url, port);
+                    if literals.is_empty() {
+                        if self.check_url_ips.read().is_empty() {
+                            tracing::warn!(
+                                "Health check URL resolution failed for '{}'; no addresses available, health probes will skip this cycle",
+                                target.host()
+                            );
+                        } else {
+                            tracing::warn!(
+                                "Health check URL resolution failed for '{}'; keeping last-known addresses",
+                                target.host()
+                            );
+                        }
+                        return;
+                    }
+                    tracing::warn!(
+                        "Health check URL resolution failed for '{}'; falling back to literal addresses",
+                        target.host()
+                    );
+                    *self.check_url_ips.write() = literals;
                     return;
                 }
             };
