@@ -6,6 +6,22 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.2-rc.3] - 2026-11-29
+
+### Fixed
+
+- A node whose detour names its own group no longer fails config loading when the group can select another member, nested group, fallback, or detour outside the chain; the config loads and only a dial that keeps landing on chain nodes fails at the 4-hop cap.
+- Member-based detour-cycle rejection is deferred while subscriptions are unexpanded and re-checked strictly once the assembled membership is rebuilt.
+- A detour setup failure (empty front group, unbound detour, or depth cap) is charged to the rider again, so repeated failures demote it instead of demoting nobody.
+- Hosts alias targets shaped like a mistyped IPv4 address (for example `192.0.2.x`) are rejected at load instead of silently becoming aliases.
+- Nodes shared with any non-URLTest automatic group are now probed unconditionally every health cycle instead of being suspended while their groups are idle, so their latency stays fresh for comparison and switching.
+- Periodic HTTP probes now ride a node's own `dialer-proxy` front, so nodes reachable only through their front are measured on their real path instead of recording unavailable every cycle.
+- A new `global.latency_check_interval` (default `300s`, restart-required) sweeps every registered node on TCP regardless of suspension, and refreshes group observations for groups whose flows ride a front.
+- Clash group delay no longer records a measurement taken through a group front into the node's latency history; the delay is still returned to the caller, and direct group measurements still record.
+- A completed manual native probe now records into the node's latency history and the node list when the measurement is direct or rode only the node's own front; group-front measurements stay in group observations only, a dead node still needs two consecutive successes before its moving average moves, and manual-probe retention now survives a reload.
+- REALITY nodes with an explicit `fp` once again retry a mask certificate with the opposite key shares, as in v0.2.1. This deliberately revises the v0.2.2-rc.2 design that withheld the retry from pinned fingerprints: a `fp=chrome` node retries X25519-only against a pre-MLKEM server, and a `fp=ios`/`safari`/`firefox` node retries hybrid against a server that requires the hybrid share.
+- Non-compliant `subtag()` DNS rules no longer fail config load: they are dropped with a warning (`subtag-dns-condition`, `subtag-dns-action`, `subtag-dns-upstream-route` or `subtag-dns-regex`) and loading continues. A dropped rule no longer reports an unknown upstream for its target.
+
 ## [0.2.2-rc.2] - 2026-11-28
 
 ### Added
@@ -281,7 +297,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.2...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.3...HEAD
+[0.2.2-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.2...v0.2.2-rc.3
 [0.2.2-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.1...v0.2.2-rc.2
 [0.2.2-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.1...v0.2.2-rc.1
 [0.2.1]: https://github.com/daeuniverse/honk/compare/v0.2.0...v0.2.1
