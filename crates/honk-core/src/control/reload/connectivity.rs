@@ -60,8 +60,7 @@ pub(in crate::control) fn grouped_node_ids(config: &Config) -> Vec<uuid::Uuid> {
     }
     ids.into_iter()
         .filter(|id| {
-            *id != honk_config::config::DIRECT_NODE_ID
-                && *id != honk_config::config::BLOCK_NODE_ID
+            *id != honk_config::config::DIRECT_NODE_ID && *id != honk_config::config::BLOCK_NODE_ID
         })
         .collect()
 }

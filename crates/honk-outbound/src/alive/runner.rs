@@ -378,7 +378,7 @@ impl AliveDialerSet {
     /// gain a fresh latency record. Backoff still gates (`should_probe`),
     /// so a shorter-than-default sweep interval cannot hammer dead nodes;
     /// UDP is not swept (TCP latency is what selection ranks on).
-    pub(crate) async fn run_full_latency_sweep_concurrent(
+    pub async fn run_full_latency_sweep_concurrent(
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,

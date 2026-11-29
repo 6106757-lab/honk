@@ -267,6 +267,7 @@ fn test_network_change_bypasses_backoff_but_requires_fresh_success() {
     let set = AliveDialerSet::new();
     let node_id = id(1);
     set.register_node(node_id, "n1".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[node_id]);
     set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
     {
         let mut states = set.states.write();
@@ -302,6 +303,7 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
         "n2".into(),
         listener.local_addr().unwrap().to_string(),
     );
+    set.sync_grouped_nodes(&[node_id]);
     set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
     {
         let mut states = set.states.write();
@@ -318,10 +320,49 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
 }
 
 #[tokio::test]
+async fn recovery_cycle_skips_ungrouped_nodes() {
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
+    for node in [id(1), id(2)] {
+        set.report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+        let mut states = set.states.write();
+        let state =
+            &mut states.get_mut(&node).unwrap()[alive_index(ProbeDomain::Tcp, IpVersion::V4)];
+        state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+        state.cooldown_until = Instant::now();
+    }
+
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+        .await;
+
+    // Probe history cannot tell here: marking a node dead writes a history
+    // entry of its own, so only the prober's calls prove who was re-probed.
+    assert_eq!(
+        calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![id(1)],
+        "only the grouped dead node must be re-probed"
+    );
+    assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
+    assert!(!set.is_alive_for(id(2), ProbeDomain::Tcp, IpVersion::V4));
+}
+
+#[tokio::test]
 async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
     let set = Arc::new(AliveDialerSet::new());
     let node_id = id(3);
     set.register_node(node_id, "n3".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[node_id]);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
     set.report_unavailable_forced(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     assert!(!set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
@@ -339,6 +380,7 @@ async fn test_periodic_cycle_tcp_cooldown_keeps_due_udp_probe() {
         let set = Arc::new(AliveDialerSet::new());
         let node_id = id(4);
         set.register_node(node_id, "n4".into(), "127.0.0.1:1".into());
+        set.sync_grouped_nodes(&[node_id]);
         set.set_http_probe(
             Arc::new(MockHttpProber {
                 result: HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
@@ -519,6 +561,7 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     // 127.0.0.1:1 refuses connections → a probe records a failure.
     set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
     set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1), id(2)]);
     set.sync_idle_groups(&[idle_reg(
         "g",
         vec![id(1)],
@@ -536,7 +579,7 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     assert!(
         !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
-        "ungrouped node must be probed"
+        "non-idle grouped node must be probed"
     );
 
     let _ = set.mark_group_active_slot("g");
@@ -545,6 +588,38 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
         !set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
         "active node must be probed"
+    );
+}
+
+#[tokio::test]
+async fn health_cycle_skips_ungrouped_nodes() {
+    let set = std::sync::Arc::new(AliveDialerSet::new());
+    // 127.0.0.1:1 refuses connections → a probe records a failure.
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
+
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+    assert!(
+        !set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "grouped node must be probed"
+    );
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "ungrouped node must not be probed"
+    );
+
+    // Joining a group makes the same node probed: it was never unprobable.
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+    assert!(
+        !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "newly grouped node must be probed"
     );
 }
 
@@ -1239,6 +1314,7 @@ async fn scheduled_udp_probe_does_not_become_an_unregistered_probe() {
     let set = Arc::new(AliveDialerSet::new());
     let node = id(1);
     set.register_node(node, "old".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[node]);
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     set.set_http_probe(
@@ -1561,6 +1637,7 @@ async fn test_tcp_probe_failure_does_not_touch_udp() {
 async fn test_health_cycle_runs_udp_probe_after_tcp() {
     let set = std::sync::Arc::new(AliveDialerSet::new());
     set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
 
     set.run_health_check_cycle(Duration::from_millis(200)).await;
@@ -3083,6 +3160,14 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
     ] {
         set.register_node(node, name.into(), "127.0.0.1:1".into());
     }
+    set.sync_grouped_nodes(&[
+        v4_only,
+        dns_blocked,
+        dead_sib,
+        alive_sib,
+        sel_dead,
+        all_dead,
+    ]);
     set.sync_idle_groups(&[
         idle_reg(
             "g_v4",
@@ -3425,6 +3510,9 @@ fn test_notify_network_change_skips_healthy_idle_nodes_and_resets_url_backoff() 
     ] {
         set.register_node(node, name.into(), "127.0.0.1:1".into());
     }
+    let mut grouped = idle_members.clone();
+    grouped.extend([active_node, selected_node, all_dead_node]);
+    set.sync_grouped_nodes(&grouped);
     set.sync_idle_groups(&[
         idle_reg(
             "g_idle",
@@ -3536,6 +3624,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
     set.register_node(sub_leaf, "sub_leaf".into(), "127.0.0.1:1".into());
     set.register_node(DIRECT_NODE_ID, "direct".into(), String::new());
     set.register_node(BLOCK_NODE_ID, "block".into(), String::new());
+    set.sync_grouped_nodes(&[direct_member, sub_leaf]);
 
     let url = "http://127.0.0.1/custom-wake";
     set.sync_idle_groups(&[IdleGroupRegistration {
@@ -3730,6 +3819,15 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     }
     set.register_node(DIRECT_NODE_ID, "direct".into(), String::new());
     set.register_node(BLOCK_NODE_ID, "block".into(), String::new());
+    set.sync_grouped_nodes(&[
+        tcp_only,
+        udp_dead,
+        v4_dead_v6_alive,
+        v4_alive_v6_dead,
+        zero_proxy,
+        dead_direct,
+        sub_leaf,
+    ]);
 
     set.sync_idle_groups(&[
         // Mixed TCP-only + UDP-capable group: UDP recovery must ignore TCP-only node.
@@ -3849,6 +3947,7 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
     ] {
         set.register_node(node, name.into(), "127.0.0.1:1".into());
     }
+    set.sync_grouped_nodes(&[dead_a, dead_b, part_dead, part_alive]);
     let url_dead = "http://127.0.0.1/zero-all-dead";
     let url_partial = "http://127.0.0.1/partial-idle";
     set.sync_idle_groups(&[
