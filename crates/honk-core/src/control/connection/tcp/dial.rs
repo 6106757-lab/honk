@@ -279,21 +279,21 @@ impl ControlPlaneHandle {
                             rejection = Some(e);
                             break;
                         }
-                        // A hop-tagged failure blames the front that
-                        // actually failed, not the rider that asked for
-                        // the dial; a setup failure names no node at all,
-                        // so nobody's liveness is charged for it.
+                        // A hop-tagged failure blames the front that actually
+                        // failed, not the rider that asked for the dial; a
+                        // setup failure names no front — the leg never got a
+                        // node — so the rider that asked for the dial is
+                        // charged, as before the hop attribution landed.
                         match honk_outbound::proxy::failed_hop(&e) {
                             Some(hop) => {
-                                if let Some(front) = hop.node {
-                                    report_dial_failure_if_current(
-                                        &runtime_generation,
-                                        &ctx.alive_set,
-                                        front,
-                                        ProbeDomain::Tcp,
-                                        ipver,
-                                    );
-                                }
+                                let blamed = hop.node.unwrap_or(node.id);
+                                report_dial_failure_if_current(
+                                    &runtime_generation,
+                                    &ctx.alive_set,
+                                    blamed,
+                                    ProbeDomain::Tcp,
+                                    ipver,
+                                );
                             }
                             None => {
                                 report_dial_failure_if_current(
