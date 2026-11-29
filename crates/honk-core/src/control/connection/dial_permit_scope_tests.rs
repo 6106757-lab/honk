@@ -498,9 +498,13 @@ async fn detour_setup_failure_demotes_rider_on_tcp_dial() {
     });
     let handle = control.spawn_handle();
     let generation = Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&[ride.clone()], 1, None)
-            .unwrap()
-            .0,
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
+            std::slice::from_ref(&ride),
+            1,
+            None,
+        )
+        .unwrap()
+        .0,
     );
     let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
     assert!(
