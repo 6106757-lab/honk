@@ -645,6 +645,12 @@ impl AliveDialerSet {
                 tracing::trace!("Skipping health check for '{}' (groups idle)", id);
                 continue;
             }
+            // The health check only covers nodes that carry traffic; display
+            // coverage for the rest belongs to the latency sweep.
+            if !self.is_node_grouped(&id) {
+                tracing::trace!("Skipping health check for '{}' (not in any group)", id);
+                continue;
+            }
             // Stopped nodes are probed too — on their slow max_cooldown
             // cadence — so recovery stays reachable (see `should_probe`).
             let tcp_due = self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4);
