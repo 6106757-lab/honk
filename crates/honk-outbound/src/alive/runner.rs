@@ -163,7 +163,6 @@ impl AliveDialerSet {
     fn finish_health_probe(&self) {
         let mut control = self.health_control.lock();
         control.active -= 1;
-        control.failed |= std::thread::panicking();
         self.health_changed.notify_waiters();
     }
 
@@ -183,8 +182,8 @@ impl AliveDialerSet {
         {
             let mut tasks = self.external_probes.lock();
             while let Some(result) = tasks.try_join_next() {
-                if result.is_err() {
-                    cancel.report_cleanup_failure();
+                if let Err(error) = result {
+                    Self::log_probe_task_panic(&error);
                 }
             }
             if tasks.len() >= 10 {
@@ -263,8 +262,8 @@ impl AliveDialerSet {
                             tasks.poll_join_next(cx)
                         }
                     }) => {
-                        if matches!(result, Some(Err(_))) {
-                            self.health_worker_failed();
+                        if let Some(Err(error)) = result {
+                            Self::log_probe_task_panic(&error);
                         }
                     }
                 }
@@ -278,6 +277,16 @@ impl AliveDialerSet {
                 drain.await?;
                 Err(HealthCheckError::DrainTimeout)
             }
+        }
+    }
+
+    /// A single probe task dying is not the health loop dying: log a panic
+    /// and keep draining. Cancellation (a dropped or aborted `JoinSet`)
+    /// stays silent. The loop's own death is still terminal and stays with
+    /// `HealthLoopGuard`.
+    fn log_probe_task_panic(error: &tokio::task::JoinError) {
+        if error.is_panic() {
+            tracing::error!(%error, "probe task panicked; continuing without it");
         }
     }
 
@@ -363,8 +372,8 @@ impl AliveDialerSet {
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
         if !cancel.is_cancelled() {
@@ -413,8 +422,8 @@ impl AliveDialerSet {
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
     }
@@ -479,8 +488,8 @@ impl AliveDialerSet {
             }
         }
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
     }
@@ -602,8 +611,8 @@ impl AliveDialerSet {
             });
         }
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
     }
@@ -677,8 +686,8 @@ impl AliveDialerSet {
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
         if cancel.is_cancelled() {
@@ -725,8 +734,8 @@ impl AliveDialerSet {
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
     }
@@ -795,8 +804,8 @@ impl AliveDialerSet {
             loop {
                 if *mode.borrow_and_update() != HealthMode::Running {
                     while let Some(result) = emergency_workers.join_next().await {
-                        if result.is_err() {
-                            this.health_worker_failed();
+                        if let Err(error) = result {
+                            Self::log_probe_task_panic(&error);
                         }
                     }
                     owner.terminal = true;
@@ -817,8 +826,8 @@ impl AliveDialerSet {
                     biased;
                     _ = mode.changed() => {}
                     Some(result) = emergency_workers.join_next(), if !emergency_workers.is_empty() => {
-                        if result.is_err() {
-                            this.health_worker_failed();
+                        if let Err(error) = result {
+                            Self::log_probe_task_panic(&error);
                         }
                     }
                     _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
