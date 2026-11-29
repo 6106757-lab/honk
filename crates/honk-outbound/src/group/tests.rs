@@ -2787,6 +2787,12 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     );
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
+    // The startup sweep has probed by now; drain its calls so the assertions
+    // below measure only the pin wakes, not the sweep.
+    calls.lock().clear();
+    // Advance again: nothing more may probe while the groups stay unpinned.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
     assert!(calls.lock().is_empty());
 
     // Pinning both a direct node and a subgroup wakes their custom-URL probes immediately

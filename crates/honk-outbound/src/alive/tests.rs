@@ -3489,7 +3489,29 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
         Duration::from_secs(1),
         2,
     );
-    // Advance past initial stagger jitter while idle so periodic ticker is 3600s away.
+    // Let the loop start so the startup sweep runs; its calls are drained
+    // below. The regular ticker's first tick (stagger jitter 0..5s after
+    // loop start) lands in the next window.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    // The startup sweep has probed by now; drain its calls so the assertions
+    // below measure only the wake behavior, not the sweep.
+    calls.lock().clear();
+    // Advance again: the regular cycle's first tick fires inside this window
+    // and re-probes the one non-suspended node once — a success leaves it
+    // due again (reset_on_success sets cooldown_until to now) — while the
+    // suspended direct_member stays untouched. Pin that single first-tick
+    // probe explicitly.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        calls.lock().clone(),
+        vec![(sub_leaf, "http://127.0.0.1/global".to_string())],
+        "only the regular cycle's first tick may probe while the group stays idle"
+    );
+    calls.lock().clear();
+    // Past every first tick (regular, recovery, latency), nothing more may
+    // probe while the group stays idle.
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
     assert!(calls.lock().is_empty());
@@ -3768,6 +3790,12 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
         Duration::from_secs(1),
         2,
     );
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    // The startup sweep has probed by now; drain its calls so the assertions
+    // below measure only the wake/recovery behavior, not the sweep.
+    calls.lock().clear();
+    // Advance again: nothing more may probe while the groups stay idle.
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
     assert!(calls.lock().is_empty());

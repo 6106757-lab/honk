@@ -84,6 +84,10 @@ async fn c28_health_reload_retains_old_period_after_rejection() {
         Duration::from_secs(300),
         Duration::from_secs(1),
     );
+    // Drain the startup sweep's observations (both leaves at t=0) so the
+    // period below is measured between regular-cycle ticks.
+    observations.recv().await.unwrap();
+    observations.recv().await.unwrap();
     let first = observations.recv().await.unwrap();
     // Both registered leaves are probed in each cycle.
     observations.recv().await.unwrap();
