@@ -6,6 +6,23 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.2-rc.4] - 2026-11-30
+
+### Fixed
+
+- The front-group refresh now measures with warm probes, so a fronted group's latency matches a manual warm probe and the node's own slow refresh instead of reporting the full dial-plus-TLS cost of a fresh connection.
+- Group health now prefers a group's own observations over its members' node rows for the same transport, purpose, measurement and family, so a direct node latency no longer shadows the fronted latency shown for a fronted group; the direct value is only a fallback when the group has no fronted record.
+- Nodes that belong to no group are now registered for health checks and covered by the latency sweep, so they show a latency (or unavailable) in the panel instead of a blank value; the periodic health check still only probes nodes that belong to a group.
+- Invalid probe nodes now record an unavailable observation instead of keeping a stale latency.
+- When check-URL refresh is locally refused, health checks keep the last resolved addresses unless literal fallbacks exist, and log a warning instead of silently freezing.
+- A panicking probe task no longer stops the whole health loop.
+- Health-check cycles now stop at a total deadline instead of running unbounded.
+- Groups with a custom check URL are now probed even when no global check URL is configured.
+- A locally refused probe no longer skips the other address family.
+- The health cycle no longer writes group observations for a fronted group that has a custom check URL, so a direct dial cannot land in such a group's observations; the front-group refresh is their only automatic writer.
+- An automatic health probe whose session warmup fails now records an unavailable observation for the node, so unreachable nodes show as unavailable in the panel instead of a blank latency.
+- The full latency sweep now runs once at startup, so nodes that only belong to URLTest groups gain a latency record immediately after a restart instead of showing blank until one whole `latency_check_interval` (default 300s) has passed. Later sweeps keep the configured cadence.
+
 ## [0.2.2-rc.3] - 2026-11-29
 
 ### Fixed
@@ -297,7 +314,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.3...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.4...HEAD
+[0.2.2-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.3...v0.2.2-rc.4
 [0.2.2-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.2...v0.2.2-rc.3
 [0.2.2-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.1...v0.2.2-rc.2
 [0.2.2-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.1...v0.2.2-rc.1
