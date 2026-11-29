@@ -595,7 +595,12 @@ impl AliveDialerSet {
         *self.http_prober.write() = Some(prober);
 
         let Ok(target) = honk_config::check::decode_health_http_target(&check_url) else {
-            tracing::warn!("Invalid health check URL; falling back to TCP probe");
+            // An empty URL is a deliberate "no global check URL" choice, not
+            // a misconfiguration; only a non-empty value that fails to parse
+            // deserves a warning.
+            if !check_url.is_empty() {
+                tracing::warn!("Invalid health check URL; falling back to TCP probe");
+            }
             *self.check_url.write() = String::new();
             self.check_url_ips.write().clear();
             return;
