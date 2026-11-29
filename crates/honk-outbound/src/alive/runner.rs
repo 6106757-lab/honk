@@ -314,6 +314,9 @@ impl AliveDialerSet {
         let mut join_set = tokio::task::JoinSet::new();
 
         for (id, registration) in nodes {
+            if !self.is_node_grouped(&id) {
+                continue;
+            }
             // Suspended nodes only recover when an owning idle automatic group
             // has no alive recovery leaf left on `(Tcp, V4)` or `(DataUdp, V4)`
             // (TC ignores DnsUdp and allows V6→V4 fallback, never V4→V6).
