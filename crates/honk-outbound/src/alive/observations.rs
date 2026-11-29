@@ -276,7 +276,11 @@ impl AliveDialerSet {
     /// let a stale ticket write to a replaced node. Returns false when the
     /// ticket's registration no longer matches, writing nothing. A dead node
     /// still needs the usual consecutive successes before the moving average
-    /// moves; the record counts toward that recovery.
+    /// moves; the record counts toward that recovery. The revival
+    /// notification runs after the registration guard is dropped:
+    /// `notify_health_change` resolves the node name through `registered`,
+    /// and parking_lot's RwLock is not reentrant, so notifying under the
+    /// guard could deadlock against a queued re-registration.
     pub fn record_manual_probe_latency(
         &self,
         ticket: &ProbeTicket,
@@ -288,11 +292,23 @@ impl AliveDialerSet {
         if !Self::same_registration(registered.get(&ticket.node), ticket.registration.as_ref()) {
             return false;
         }
-        // Hold the guard across the write: a re-registration between the
-        // check and `record_probe_latency` must block (its `write()` waits
-        // for this `read()`), so a stale ticket cannot write to a replaced
-        // node. Lock order matches `register_node` (registered, then states).
-        self.record_probe_latency(ticket.node, domain, ipver, latency);
+        // Hold the guard across the check and the write: a re-registration
+        // between them must block (its `write()` waits for this `read()`), so
+        // a stale ticket cannot write to a replaced node. Lock order matches
+        // `register_node` (registered, then states).
+        let revived = self.record_probe_latency_state(ticket.node, domain, ipver, latency, false);
+        // Notifications run unlocked, as in `apply_probe_result`: the
+        // callback below re-reads `registered`, which would deadlock under
+        // this guard when a writer is queued.
+        drop(registered);
+        if revived {
+            self.notify_health_change(ticket.node, domain, ipver, true, || {
+                Self::same_registration(
+                    self.registered.read().get(&ticket.node),
+                    ticket.registration.as_ref(),
+                )
+            });
+        }
         true
     }
 
@@ -832,6 +848,50 @@ mod tests {
         assert_eq!(
             set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
             Some(Duration::from_millis(20))
+        );
+    }
+
+    #[test]
+    fn manual_probe_latency_revival_notifies_after_guard_drop() {
+        // Pins that the revival notification still fires after the B2 split
+        // (check + write under the guard, notify after dropping it). This
+        // test cannot prove the absence of the deadlock itself — a queued
+        // writer landing in the microsecond window is not reproducible in a
+        // test; that rests on the lock-graph audit. It does fail if the
+        // notify is lost in the split.
+        let set = AliveDialerSet::new();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls2 = calls.clone();
+        set.set_ebpf_callback(Box::new(move |_node_id, o, d, ip, alive| {
+            calls2.lock().unwrap().push((o, d, ip, alive));
+        }));
+        let node = Uuid::from_u128(1);
+        set.enable_health_history();
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        // Forced death bypasses the new-node grace period and emits no
+        // notification of its own, so the callback log starts empty.
+        set.report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+        let ticket = set.probe_ticket(node);
+        assert!(set.record_manual_probe_latency(
+            &ticket,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(10),
+        ));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "one success must not revive a dead node"
+        );
+        assert!(set.record_manual_probe_latency(
+            &ticket,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(20),
+        ));
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(0u8, 0u32, 0u32, true)],
+            "the second success revives the node and must notify"
         );
     }
 }
