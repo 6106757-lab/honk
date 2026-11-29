@@ -151,10 +151,23 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             ) {
                 Ok(runtime) => runtime,
                 Err(_) => {
-                    return honk_outbound::alive::HttpProbeResult::SetupFailure(
-                        "invalid node for health probe".into(),
-                    )
-                    .into();
+                    // A node that fails admission can never be dialled, so
+                    // the failure is recorded as unavailable — the same
+                    // calibre the warmup failure uses below. Without the
+                    // observation the health cycle would leave the node with
+                    // no record at all.
+                    return honk_outbound::alive::HttpProbeOutcome {
+                        result: honk_outbound::alive::HttpProbeResult::SetupFailure(
+                            "invalid node for health probe".into(),
+                        ),
+                        observation: Some(honk_outbound::alive::HealthObservation::probe(
+                            ProbeDomain::Tcp,
+                            honk_outbound::alive::HealthMeasurement::HttpHeaders,
+                            target_family(addr),
+                            None,
+                            std::time::SystemTime::now(),
+                        )),
+                    };
                 }
             };
             let warm_feedback = if runtime
