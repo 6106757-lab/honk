@@ -1102,3 +1102,90 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
         "NOOP reload must release config write guard before running clear_override callbacks"
     );
 }
+
+/// A group custom check URL still produces URL observations when no global
+/// check URL is configured: the installer must install the HTTP prober
+/// unconditionally, not only when `tcp_check_url` is non-empty.
+//
+// The leaf points at an unlistening port, so the probe fails — but the
+// failure record itself is the proof: without an installed prober,
+// `probe_node_with_url` returns false before creating any URL state. A
+// success sample is not reachable here: user-defined Direct nodes are
+// contractually forbidden (honk-config node validation reserves Direct for
+// the builtin), and a SOCKS5 leaf would need an in-test relay server.
+#[tokio::test]
+async fn custom_url_probe_works_without_global_check_url() {
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_outbound::alive::UrlProbeMember;
+
+    // Mock HTTP server answering 204 to any request.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    match stream.read_line(&mut request).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/custom");
+    let node = canonical_socks5("t7-node", "127.0.0.1", 11, None);
+    let mut config = health_config(String::new());
+    config.ensure_builtin_nodes();
+    config.nodes.push(node.clone());
+    config.groups = vec![Group {
+        name: "t7".into(),
+        policy: GroupPolicy::URLTest,
+        nodes: vec![node.id],
+        check_url: Some(url.clone()),
+        ..Default::default()
+    }];
+
+    let cp = control_plane(config);
+    cp.install_http_prober().await;
+
+    let alive = cp.alive_set();
+    // Never-active groups start idle-suspended, and the URL phase skips an
+    // idle group with no pinned members; waking the group is what lets the
+    // cycle probe it at all.
+    let _ = alive.mark_group_active_slot("t7");
+    alive.register_node(node.id, "t7-node".into(), "127.0.0.1:11".into());
+    alive.sync_grouped_nodes(&[node.id]);
+    alive.sync_group_check_urls(&[("t7".into(), url.clone())]);
+    let leaf = node.id;
+    alive.set_url_member_resolver(Some(Arc::new(move |group| {
+        if group == "t7" {
+            vec![UrlProbeMember {
+                tag: "t7-node".into(),
+                leaf,
+                native: None,
+            }]
+        } else {
+            Vec::new()
+        }
+    })));
+
+    alive
+        .run_health_check_cycle(
+            Duration::from_secs(2),
+            honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
+        )
+        .await;
+    assert!(
+        alive.has_url_state("t7-node", &url),
+        "custom-URL probe must leave URL state even with no global check URL"
+    );
+    task.abort();
+}
