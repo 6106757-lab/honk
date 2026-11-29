@@ -429,6 +429,10 @@ fn invalid_alias_rules_report_their_line() {
         ("full:bad.test bad!name\n", "invalid IP or alias"),
         ("full:typo.test 192.0.2.300\n", "invalid IP or alias"),
         ("full:short.test 10.0.1\n", "invalid IP or alias"),
+        ("full:probe.test 192.0.2.x\n", "invalid IP or alias"),
+        ("full:probe.test 10.0.0.1a\n", "invalid IP or alias"),
+        ("full:probe.test 192.168.0.256a\n", "invalid IP or alias"),
+        ("domain:probe.test 192.0.2.x\n", "invalid IP or alias"),
         ("full:SELF.test. self.test\n", "names itself"),
         ("self.test self.test.\n", "names itself"),
     ] {
@@ -438,6 +442,34 @@ fn invalid_alias_rules_report_their_line() {
         assert!(error.contains("on line 3"), "{rules:?}: {error}");
         assert!(error.contains(reason), "{rules:?}: {error}");
     }
+}
+
+#[test]
+fn ipv4_shaped_names_are_rejected_but_real_hostnames_load() {
+    let hosts = HostsFile::parse_rules(
+        "full:a.test 192.168.1.1.example.com\n\
+         full:b.test node-1.example\n\
+         full:c.test backend.internal\n\
+         full:d.test target.test\n\
+         full:e.test 192.0.2.1\n",
+    )
+    .unwrap();
+    for name in ["a.test", "b.test", "c.test", "d.test"] {
+        assert!(
+            matches!(hosts.target_for(name), Some(HostsTarget::Alias(_))),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        hosts.addresses_for("e.test"),
+        Some([IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))].as_slice())
+    );
+    // `a.1.2.3` is already rejected by the last-label-all-digits rule; it is
+    // not an accept case.
+    assert!(HostsFile::parse_rules("full:f.test a.1.2.3\n").is_err());
+    // Deliberate residual gaps: a 3-label token and a hyphenated last label
+    // stay accepted.
+    assert!(HostsFile::parse_rules("full:g.test 10.0.1a\nfull:h.test 192.0.2.1-a\n").is_ok());
 }
 
 #[test]
