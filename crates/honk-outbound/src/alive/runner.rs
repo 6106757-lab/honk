@@ -311,6 +311,7 @@ impl AliveDialerSet {
         );
     }
 
+    #[cfg(feature = "owned-tasks")]
     fn health_worker_failed(&self) {
         self.health_control.lock().failed = true;
         self.health_mode.send_replace(HealthMode::Stopped);
