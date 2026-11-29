@@ -4851,3 +4851,168 @@ fn remove_node_cleans_pinned_url_members_and_stale_markers() {
     assert!(set.pinned_url_members_for("g").is_empty());
     assert!(set.pinned_url_members.read().is_empty());
 }
+
+/// Refuses IPv4 targets locally and succeeds for IPv6 ones, so a probe run
+/// proves the other family still runs after a local refusal.
+struct RefusingHttpProber;
+
+impl HttpProber for RefusingHttpProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            if addr.is_ipv4() {
+                HttpProbeOutcome {
+                    result: HttpProbeResult::LocalRefusal(crate::proxy::PacketRejection::Policy),
+                    observation: None,
+                }
+            } else {
+                let latency = Duration::from_millis(7);
+                HttpProbeOutcome {
+                    result: HttpProbeResult::WarmSuccess(latency),
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        IpVersion::V6,
+                        Some(latency),
+                        std::time::SystemTime::now(),
+                    )),
+                }
+            }
+        })
+    }
+}
+
+/// A local refusal on V4 must not skip the V6 family, and the refused family
+/// must not be charged a failure: a single mis-recorded failure is below the
+/// 3-strike `is_alive_for` threshold, so the test asserts on history and on
+/// three rounds instead.
+#[tokio::test]
+async fn local_refusal_on_v4_does_not_skip_v6() {
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    set.register_node(node, "n1".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(RefusingHttpProber),
+        "http://check.example/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    // Both families in one check URL, so one probe round covers both.
+    *set.check_url_ips.write() = vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()];
+    for _ in 0..3 {
+        assert!(set.probe_node(node, Duration::from_secs(1)).await);
+    }
+    assert!(
+        set.get_probe_history(node, ProbeDomain::Tcp, IpVersion::V6)
+            .iter()
+            .any(|record| record.success),
+        "V6 must still be probed after a V4 local refusal"
+    );
+    assert!(
+        !set.get_probe_history(node, ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| !record.success),
+        "a locally refused family must not be charged a failure"
+    );
+    assert!(set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+/// Custom-URL path, same rule: a refused V4 address must not skip the
+/// remaining V6 address, and repeated refusals must not flip the URL state.
+#[tokio::test]
+async fn local_refusal_on_v4_does_not_skip_v6_custom_url() {
+    let set = AliveDialerSet::new();
+    let node = id(2);
+    set.register_node(node, "n2".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(RefusingHttpProber),
+        "http://check.example/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let url = "http://127.0.0.1/custom";
+    // The custom URL resolves its own addresses; write both families
+    // directly so one round covers both.
+    set.url_check_ips.write().insert(
+        url.to_string(),
+        vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()],
+    );
+    for _ in 0..3 {
+        assert!(
+            set.probe_node_with_url("n2", node, url, Duration::from_secs(1), None)
+                .await,
+            "custom-URL probe must succeed via V6 after a V4 refusal"
+        );
+    }
+    assert!(set.is_alive_for_url("n2", url));
+    assert!(set.get_avg_latency_for_url("n2", url).is_some());
+}
+
+/// Refuses every target locally. Pins the URL-path `refused_only` marker:
+/// when no address succeeds, the marker is the only thing standing between
+/// a local refusal and a recorded failure (the V6-success case in
+/// `local_refusal_on_v4_does_not_skip_v6_custom_url` never reaches it,
+/// because `any_ok` guards the failure record on its own).
+struct AllRefusingHttpProber;
+
+impl HttpProber for AllRefusingHttpProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        _addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result: HttpProbeResult::LocalRefusal(crate::proxy::PacketRejection::Policy),
+                observation: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn all_refused_custom_url_records_no_failure() {
+    let set = AliveDialerSet::new();
+    let node = id(3);
+    set.register_node(node, "n3".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(AllRefusingHttpProber),
+        "http://check.example/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let url = "http://127.0.0.1/custom";
+    set.url_check_ips.write().insert(
+        url.to_string(),
+        vec!["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()],
+    );
+    for _ in 0..3 {
+        assert!(
+            !set.probe_node_with_url("n3", node, url, Duration::from_secs(1), None)
+                .await,
+            "an all-refused probe still reports failure to its caller"
+        );
+    }
+    // Three rounds of pure local refusal must not flip the URL state: no
+    // failure was ever recorded for the member.
+    assert!(set.is_alive_for_url("n3", url));
+    assert!(!set.has_url_state("n3", url));
+}
