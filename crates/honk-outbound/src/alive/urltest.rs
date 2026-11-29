@@ -1,8 +1,8 @@
 use super::collection::DialerCollection;
 use super::{
-    AliveDialerSet, DEFAULT_GROUP_IDLE_TIMEOUT, IpVersion, ProbeDomain, RECOVERY_SUCCESSES_NEEDED,
-    UrlMemberResolver, UrlProbeMember, UrlProbeState, alive_index, probe_backoff,
-    probe_failure_threshold,
+    AliveDialerSet, DEFAULT_GROUP_IDLE_TIMEOUT, GroupProbeContext, IpVersion, ProbeDomain,
+    RECOVERY_SUCCESSES_NEEDED, UrlMemberResolver, UrlProbeMember, UrlProbeState, alive_index,
+    probe_backoff, probe_failure_threshold,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -279,6 +279,37 @@ impl AliveDialerSet {
             .as_ref()
             .map(|r| r(group))
             .unwrap_or_default()
+    }
+
+    /// Replace the whole fronted-group set (config reload): every group whose
+    /// flows ride a front. The health cycle still probes such groups' members,
+    /// but their group observations belong to the fronted-group refresh.
+    pub fn sync_fronted_groups(&self, groups: &[String]) {
+        let mut fronted = self.fronted_groups.write();
+        fronted.clear();
+        fronted.extend(groups.iter().cloned());
+    }
+
+    /// Whether the group's flows ride a front.
+    pub fn is_group_fronted(&self, group: &str) -> bool {
+        self.fronted_groups.read().contains(group)
+    }
+
+    /// The native group-observation context for a custom-URL probe of `group`:
+    /// withheld when the group rides a front, so the direct health-check
+    /// measurement never lands in its group observations. The probe itself
+    /// still runs and its URL liveness is recorded either way.
+    pub fn url_probe_context(
+        &self,
+        group: &str,
+        member: &UrlProbeMember,
+        epoch: Option<Uuid>,
+    ) -> Option<(GroupProbeContext, Uuid)> {
+        if self.is_group_fronted(group) {
+            None
+        } else {
+            member.native.zip(epoch)
+        }
     }
 
     /// Whether the member is alive for a custom check URL. The key is the

@@ -100,6 +100,7 @@ impl ControlPlane {
         // Fixed probe nodes are published below once GroupManager exists.
         alive_set.sync_idle_groups(&idle_group_registrations(&config));
         alive_set.sync_group_check_urls(&group_check_url_registrations(&config));
+        alive_set.sync_fronted_groups(&fronted_group_names(&config));
         let outbound_id_map = Arc::new(parking_lot::RwLock::new(build_outbound_id_map(&config)));
         {
             let map = outbound_id_map.clone();

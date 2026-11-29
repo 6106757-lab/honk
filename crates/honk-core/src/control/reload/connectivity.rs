@@ -226,6 +226,19 @@ pub(in crate::control) fn group_check_url_registrations(config: &Config) -> Vec<
         .collect()
 }
 
+/// Build the names of groups whose flows ride a front — the input to
+/// [`AliveDialerSet::sync_fronted_groups`]. A group counts when it names a
+/// `detour:` of its own (including `direct`) or inherits one from a nested
+/// group, the same predicate the fronted-group refresh uses.
+pub(in crate::control) fn fronted_group_names(config: &Config) -> Vec<String> {
+    config
+        .groups
+        .iter()
+        .filter(|group| crate::control::node_detour::group_has_detour(config, &group.name))
+        .map(|group| group.name.clone())
+        .collect()
+}
+
 /// Publish idle-group membership, custom `check_url` targets, and fixed probe
 /// selections under the caller's publication guards. Call `wake()` on the
 /// returned token only after dropping those guards.
@@ -234,9 +247,11 @@ pub(in crate::control) fn publish_group_probe_state(
     group_manager: &GroupManager,
     idle_groups: &[honk_outbound::alive::IdleGroupRegistration],
     check_urls: &[(String, String)],
+    fronted_groups: &[String],
 ) -> honk_outbound::group::SelectedProbeWake {
     alive_set.sync_idle_groups(idle_groups);
     alive_set.sync_group_check_urls(check_urls);
+    alive_set.sync_fronted_groups(fronted_groups);
     group_manager.stage_selected_probe_wake()
 }
 
@@ -450,11 +465,17 @@ impl ControlPlane {
         let (added, removed) = sync_health_check_nodes(&self.alive_set, &config);
         let idle_groups = idle_group_registrations(&config);
         let check_urls = group_check_url_registrations(&config);
+        let fronted_groups = fronted_group_names(&config);
         let probe_wake = {
             let mut group_manager = self.group_manager.write();
             new_gm.publish_score_membership();
-            let probe_wake =
-                publish_group_probe_state(&self.alive_set, &new_gm, &idle_groups, &check_urls);
+            let probe_wake = publish_group_probe_state(
+                &self.alive_set,
+                &new_gm,
+                &idle_groups,
+                &check_urls,
+                &fronted_groups,
+            );
             *group_manager = Arc::new(new_gm);
             probe_wake
         };
@@ -464,6 +485,41 @@ impl ControlPlane {
             config.groups.len(),
             added,
             removed,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(name: &str, detour: Option<&str>, groups: &[&str]) -> Group {
+        Group {
+            name: name.into(),
+            detour: detour.map(str::to_string),
+            groups: groups.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fronted_group_names_covers_explicit_direct_and_inherited() {
+        let mut config = Config::default();
+        config
+            .groups
+            .push(group("fronted", Some("some-front"), &[]));
+        config.groups.push(group("plain", None, &[]));
+        config.groups.push(group("direct", Some("direct"), &[]));
+        config.groups.push(group("inner", Some("some-front"), &[]));
+        config.groups.push(group("outer", None, &["inner"]));
+        assert_eq!(
+            fronted_group_names(&config),
+            vec![
+                "fronted".to_string(),
+                "direct".to_string(),
+                "inner".to_string(),
+                "outer".to_string(),
+            ]
         );
     }
 }

@@ -460,6 +460,11 @@ pub struct AliveDialerSet {
     /// each probe cycle through `url_member_resolver` — sub-group picks
     /// change over time, a static list would go stale.
     group_check_urls: RwLock<HashMap<String, String>>,
+    /// Groups whose flows ride a front (`detour:` of their own or inherited):
+    /// the health cycle still probes their members, but must not write the
+    /// direct measurement into their group observations — the fronted-group
+    /// refresh owns those. Synced from config on bootstrap and every reload.
+    fronted_groups: RwLock<HashSet<String>>,
     /// Resolves a group's member tags to `(tag, current leaf node)` pairs
     /// for custom-URL probing (installed by honk-core via the group
     /// manager; direct members map to themselves).
@@ -545,6 +550,7 @@ impl AliveDialerSet {
             pending_url_group_wakes: Mutex::new(HashSet::new()),
             url_group_wake_notify: tokio::sync::Notify::new(),
             group_check_urls: RwLock::new(HashMap::new()),
+            fronted_groups: RwLock::new(HashSet::new()),
             url_member_resolver: RwLock::new(None),
             url_states: RwLock::new(HashMap::new()),
             url_collections: RwLock::new(HashMap::new()),

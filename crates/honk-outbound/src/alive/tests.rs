@@ -709,6 +709,39 @@ impl HttpProber for DelayedHttpProber {
     }
 }
 
+/// Always succeeds and always carries the observation, unlike
+/// [`MockHttpProber`] (whose `From` conversion drops it): the shape the real
+/// `ProxyHttpProber` returns, for tests that assert on recorded observations.
+struct ObservationHttpProber;
+
+impl HttpProber for ObservationHttpProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result: HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
+                observation: Some(HealthObservation::probe(
+                    ProbeDomain::Tcp,
+                    HealthMeasurement::HttpHeaders,
+                    if addr.is_ipv4() {
+                        IpVersion::V4
+                    } else {
+                        IpVersion::V6
+                    },
+                    Some(Duration::from_millis(7)),
+                    std::time::SystemTime::now(),
+                )),
+            }
+        })
+    }
+}
+
 #[tokio::test]
 async fn invalid_http_check_url_falls_back_before_probe_cycles() {
     let set = AliveDialerSet::new();
@@ -2325,6 +2358,72 @@ async fn native_custom_probe_retains_sampled_leaf_and_rejects_old_config() {
             assert!(set.group_health_observations(id(3)).is_empty());
         }
     }
+}
+
+/// A fronted group's health-cycle custom-URL probe must not write its direct
+/// measurement into the group's observations — the fronted-group refresh owns
+/// those. The probe itself still runs: its URL liveness is recorded either
+/// way. A front-free group keeps the old behaviour (observation recorded).
+#[tokio::test]
+async fn fronted_group_custom_url_probe_writes_no_group_observation() {
+    for fronted in [false, true] {
+        let set = Arc::new(AliveDialerSet::new());
+        set.enable_health_history();
+        set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+        let url = "http://127.0.0.1/";
+        set.sync_group_check_urls(&[("group".into(), url.into())]);
+        let context = GroupProbeContext {
+            group_id: id(3),
+            member_id: id(4),
+        };
+        set.set_http_probe(Arc::new(ObservationHttpProber), url.into(), "HEAD".into())
+            .await;
+        set.set_url_member_resolver(Some(Arc::new(move |_| {
+            vec![UrlProbeMember {
+                tag: "sub".into(),
+                leaf: id(1),
+                native: Some(context),
+            }]
+        })));
+        if fronted {
+            set.sync_fronted_groups(&["group".to_string()]);
+        }
+        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+            .await;
+        assert!(
+            set.is_alive_for_url("sub", url),
+            "fronted={fronted}: the custom-URL probe must still run"
+        );
+        let samples = set.group_health_observations(id(3));
+        if fronted {
+            assert!(
+                samples.is_empty(),
+                "fronted group must keep no group observation from the health cycle"
+            );
+        } else {
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].member_id, id(4));
+            assert_eq!(samples[0].node_id, id(1));
+            assert_eq!(
+                samples[0].observation.latency,
+                Some(Duration::from_millis(7))
+            );
+        }
+    }
+}
+
+/// `sync_fronted_groups` replaces the whole set on reload.
+#[test]
+fn test_sync_fronted_groups_replaces() {
+    let set = AliveDialerSet::new();
+    set.sync_fronted_groups(&["a".to_string(), "b".to_string()]);
+    assert!(set.is_group_fronted("a"));
+    assert!(set.is_group_fronted("b"));
+    set.sync_fronted_groups(&["b".to_string()]);
+    assert!(!set.is_group_fronted("a"));
+    assert!(set.is_group_fronted("b"));
+    set.sync_fronted_groups(&[]);
+    assert!(!set.is_group_fronted("b"));
 }
 
 #[test]

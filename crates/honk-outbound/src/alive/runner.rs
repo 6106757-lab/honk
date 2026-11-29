@@ -467,16 +467,11 @@ impl AliveDialerSet {
                 let this = Arc::clone(self);
                 let url = url.clone();
                 let permit = Arc::clone(&semaphore);
+                let native = self.url_probe_context(&group, &member, native_epoch);
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
-                        &member.tag,
-                        member.leaf,
-                        &url,
-                        timeout,
-                        member.native.zip(native_epoch),
-                    )
-                    .await;
+                    this.probe_node_with_url(&member.tag, member.leaf, &url, timeout, native)
+                        .await;
                 });
             }
         }
@@ -540,7 +535,7 @@ impl AliveDialerSet {
                     member.leaf,
                     &url,
                     timeout,
-                    member.native.zip(native_epoch),
+                    self.url_probe_context(&group, &member, native_epoch),
                 )
                 .await;
             }
@@ -596,16 +591,11 @@ impl AliveDialerSet {
             let this = Arc::clone(self);
             let url = url.clone();
             let permit = Arc::clone(&semaphore);
+            let native = self.url_probe_context(group, &member, native_epoch);
             join_set.spawn(async move {
                 let _p = permit.acquire().await;
-                this.probe_node_with_url(
-                    &member.tag,
-                    member.leaf,
-                    &url,
-                    timeout,
-                    member.native.zip(native_epoch),
-                )
-                .await;
+                this.probe_node_with_url(&member.tag, member.leaf, &url, timeout, native)
+                    .await;
             });
         }
         while let Some(result) = join_set.join_next().await {
@@ -716,16 +706,11 @@ impl AliveDialerSet {
                 let this = self.clone();
                 let url = url.clone();
                 let permit = semaphore.clone();
+                let native = self.url_probe_context(&group, &member, native_epoch);
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
-                        &member.tag,
-                        member.leaf,
-                        &url,
-                        timeout,
-                        member.native.zip(native_epoch),
-                    )
-                    .await;
+                    this.probe_node_with_url(&member.tag, member.leaf, &url, timeout, native)
+                        .await;
                 });
             }
         }
