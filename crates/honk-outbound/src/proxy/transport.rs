@@ -293,10 +293,7 @@ pub(crate) async fn maybe_tls_wrap_concrete(
             .await
             {
                 Ok(stream) => stream,
-                Err(error)
-                    if crate::reality::reality_mask_certificate(&error)
-                        && crate::tls::reality_key_share_fallback(node) =>
-                {
+                Err(error) if crate::reality::reality_mask_certificate(&error) => {
                     // The failed handshake has dropped its SSL/TCP before admission
                     // transfers. Supplied sockets cannot spend another dial's credit.
                     let replacement = async {
@@ -341,11 +338,12 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                             &reality,
                             fingerprint,
                             // The retry flips the first attempt's key shares.
-                            // The gate above only opens this arm when no
-                            // fingerprint pins the hello, so the flip here is
-                            // hybrid-first to classical; keep the expression
-                            // instead of a literal `false` so it stays correct
-                            // if the first attempt's default ever changes.
+                            // The flip runs in both directions: hybrid-first
+                            // to classical, and X25519-only to hybrid for
+                            // fingerprints that lead with X25519; keep the
+                            // expression instead of a literal so it stays
+                            // correct if the first attempt's default ever
+                            // changes.
                             !hybrid_first,
                             alpn,
                         )

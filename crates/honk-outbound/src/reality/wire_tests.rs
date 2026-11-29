@@ -332,20 +332,36 @@ async fn mask_retries_fresh_classical_and_only_authenticated_stream_carries_data
 }
 
 #[tokio::test]
-async fn mask_certificate_with_pinned_ios_fingerprint_does_not_redial() {
-    let (result, captured) = exercise_with_fingerprint(&[Reply::Mask], false, Some("ios")).await;
-    let error = result.expect_err("a pinned fingerprint must not redial a mask certificate");
-    assert!(error.is::<super::RealityMaskCertificate>());
-    assert_eq!(captured.len(), 1);
+async fn mask_certificate_with_pinned_ios_fingerprint_redials_hybrid() {
+    let (result, captured) =
+        exercise_with_fingerprint(&[Reply::Mask, Reply::Authenticated], false, Some("ios")).await;
+    assert_eq!(result.unwrap(), SERVER_DATA);
+    assert_eq!(captured.len(), 2);
+    assert_ne!(captured[0].peer, captured[1].peer);
+    // First hello X25519-only, second hello hybrid — the mirror image of the
+    // chrome case. Do NOT reuse assert_fresh_classical_retry here: it asserts
+    // first [0x11ec, 29] then [29].
+    let first_shares = key_shares(&captured[0].hello);
+    let second_shares = key_shares(&captured[1].hello);
     assert_eq!(
-        key_shares(&captured[0].hello)
+        first_shares
             .iter()
             .map(|(group, _)| *group)
             .collect::<Vec<_>>(),
         [29]
     );
-    // The gate closes only the retry, not the first dial: an ios node still
-    // authenticates in one X25519-only hello.
+    assert_eq!(
+        second_shares
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>(),
+        [0x11ec, 29]
+    );
+    assert_ne!(&captured[0].hello[6..38], &captured[1].hello[6..38]);
+    assert_ne!(&captured[0].hello[26..38], &captured[1].hello[26..38]);
+    assert_ne!(first_shares[0].1, second_shares[1].1);
+    // No mask certificate, no retry: an ios node still authenticates in one
+    // X25519-only hello.
     let (result, captured) =
         exercise_with_fingerprint(&[Reply::Authenticated], false, Some("ios")).await;
     assert_eq!(result.unwrap(), SERVER_DATA);
@@ -353,18 +369,12 @@ async fn mask_certificate_with_pinned_ios_fingerprint_does_not_redial() {
 }
 
 #[tokio::test]
-async fn mask_certificate_with_pinned_chrome_fingerprint_does_not_redial() {
-    let (result, captured) = exercise_with_fingerprint(&[Reply::Mask], false, Some("chrome")).await;
-    let error = result.expect_err("a pinned fingerprint must not redial a mask certificate");
-    assert!(error.is::<super::RealityMaskCertificate>());
-    assert_eq!(captured.len(), 1);
-    assert_eq!(
-        key_shares(&captured[0].hello)
-            .iter()
-            .map(|(group, _)| *group)
-            .collect::<Vec<_>>(),
-        [0x11ec, 29]
-    );
+async fn mask_certificate_with_pinned_chrome_fingerprint_redials_classical() {
+    let (result, captured) =
+        exercise_with_fingerprint(&[Reply::Mask, Reply::Authenticated], false, Some("chrome"))
+            .await;
+    assert_eq!(result.unwrap(), SERVER_DATA);
+    assert_fresh_classical_retry(&captured);
 }
 
 #[tokio::test]

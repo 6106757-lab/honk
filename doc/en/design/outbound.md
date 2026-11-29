@@ -535,7 +535,8 @@ session resumption.
 The shared VLESS/Trojan/VMess transport permits one compatibility attempt only
 when the first completed TLS handshake presents a non-ed25519 leaf. It drops
 that connection, then opens a fresh bypass-marked TCP socket to the same peer
-address and offers only X25519. SNI, server public key and short ID are unchanged;
+address and offers the opposite key-share set: X25519-only after a hybrid
+first attempt, or the hybrid set after an X25519-only first attempt. SNI, server public key and short ID are unchanged;
 the SSL state, client random and ephemeral key are new. The replacement must
 pass the same REALITY HMAC authentication before any proxy header or application
 data is sent. An invalid ed25519 HMAC, missing certificate, TLS/IO error or HRR
