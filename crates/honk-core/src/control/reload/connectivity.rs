@@ -48,6 +48,24 @@ pub(in crate::control) fn groups_by_name(
     config.groups.iter().map(|g| (g.name.as_str(), g)).collect()
 }
 
+/// Nodes reachable through group membership or explicit finals, excluding
+/// the built-in direct/block nodes: the input to
+/// [`AliveDialerSet::sync_grouped_nodes`]. The health check only probes
+/// these; the latency sweep covers every registered node.
+pub(in crate::control) fn grouped_node_ids(config: &Config) -> Vec<uuid::Uuid> {
+    let by_name = groups_by_name(config);
+    let mut ids = std::collections::BTreeSet::new();
+    for group in &config.groups {
+        collect_group_leaf_ids(group, config, &by_name, 0, &mut Vec::new(), &mut ids);
+    }
+    ids.into_iter()
+        .filter(|id| {
+            *id != honk_config::config::DIRECT_NODE_ID
+                && *id != honk_config::config::BLOCK_NODE_ID
+        })
+        .collect()
+}
+
 /// Nodes reachable through group membership or explicit finals are probed
 /// for alive display and recovery, including Selector leaves. Ungrouped
 /// nodes are skipped unless no reachable leaves exist.
@@ -73,15 +91,16 @@ pub(in crate::control) fn health_check_targets(
         .collect()
 }
 
-/// Synchronize alive-set health-check registrations with the config's
-/// group membership: register nodes that are new or whose name/address
-/// changed, remove nodes that left the checked set. Unchanged
-/// registrations keep their probe state and grace period. Returns
-/// `(added, removed)` counts.
+/// Synchronize alive-set health-check registrations with the config:
+/// register nodes that are new or whose name/address changed, remove nodes
+/// that left the config. Unchanged registrations keep their probe state and
+/// grace period. The grouped-node set is published from the same snapshot.
+/// Returns `(added, removed)` counts.
 pub(in crate::control) fn sync_health_check_nodes(
     alive_set: &AliveDialerSet,
     config: &Config,
 ) -> (usize, usize) {
+    alive_set.sync_grouped_nodes(&grouped_node_ids(config));
     let desired: std::collections::HashMap<uuid::Uuid, (String, String)> =
         health_check_targets(config)
             .into_iter()

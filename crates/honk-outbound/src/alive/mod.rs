@@ -465,6 +465,10 @@ pub struct AliveDialerSet {
     /// direct measurement into their group observations — the fronted-group
     /// refresh owns those. Synced from config on bootstrap and every reload.
     fronted_groups: RwLock<HashSet<String>>,
+    /// Nodes that belong to at least one group: the health check only
+    /// probes these, while the latency sweep covers every registered node.
+    /// Synced from config on bootstrap and every reload.
+    grouped_nodes: RwLock<HashSet<Uuid>>,
     /// Resolves a group's member tags to `(tag, current leaf node)` pairs
     /// for custom-URL probing (installed by honk-core via the group
     /// manager; direct members map to themselves).
@@ -551,6 +555,7 @@ impl AliveDialerSet {
             url_group_wake_notify: tokio::sync::Notify::new(),
             group_check_urls: RwLock::new(HashMap::new()),
             fronted_groups: RwLock::new(HashSet::new()),
+            grouped_nodes: RwLock::new(HashSet::new()),
             url_member_resolver: RwLock::new(None),
             url_states: RwLock::new(HashMap::new()),
             url_collections: RwLock::new(HashMap::new()),

@@ -295,6 +295,20 @@ impl AliveDialerSet {
         self.fronted_groups.read().contains(group)
     }
 
+    /// Replace the whole grouped-node set (config reload): every node that
+    /// belongs to at least one group. The health check only probes these;
+    /// the latency sweep covers every registered node.
+    pub fn sync_grouped_nodes(&self, nodes: &[Uuid]) {
+        let mut grouped = self.grouped_nodes.write();
+        grouped.clear();
+        grouped.extend(nodes.iter().copied());
+    }
+
+    /// Whether the node belongs to at least one group.
+    pub fn is_node_grouped(&self, node: &Uuid) -> bool {
+        self.grouped_nodes.read().contains(node)
+    }
+
     /// The native group-observation context for a custom-URL probe of `group`:
     /// withheld when the group rides a front, so the direct health-check
     /// measurement never lands in its group observations. The probe itself
