@@ -115,6 +115,12 @@ pub(in crate::control) fn sync_health_check_nodes(
 /// chosen subgroups activate on traversal, and `Selector` groups stay isolated
 /// to their fixed selections. Automatic groups also carry their reachable
 /// non-builtin TCP and UDP recovery leaves for datapath-parity idle recovery.
+///
+/// Leaves shared with a non-URLTest Automatic group are excluded from every
+/// entry's `members`: those nodes are probed unconditionally (main's rule),
+/// so only URLTest-only nodes and nodes held by a Selector can ever suspend.
+/// Selector groups do not contribute to the exclusion set — an unselected
+/// Selector member stays suspended by design. Recovery leaves are untouched.
 pub(in crate::control) fn idle_group_registrations(
     config: &Config,
 ) -> Vec<honk_outbound::alive::IdleGroupRegistration> {
@@ -128,6 +134,18 @@ pub(in crate::control) fn idle_group_registrations(
         collect_group_leaf_ids(g, config, &by_name, 0, &mut Vec::new(), &mut ids);
         ids
     };
+    // Nodes a non-URLTest Automatic group can select must keep fresh health
+    // data: exclude them from the suspension index entirely. Builtins are
+    // not real nodes and never enter the set.
+    let always_probed_node_ids: std::collections::BTreeSet<uuid::Uuid> = config
+        .groups
+        .iter()
+        .filter(|g| g.policy != GroupPolicy::URLTest && g.policy != GroupPolicy::Selector)
+        .flat_map(&leaf_ids)
+        .filter(|id| {
+            *id != honk_config::config::DIRECT_NODE_ID && *id != honk_config::config::BLOCK_NODE_ID
+        })
+        .collect();
     config
         .groups
         .iter()
@@ -148,6 +166,7 @@ pub(in crate::control) fn idle_group_registrations(
                     }
                 }
             }
+            members.retain(|id| !always_probed_node_ids.contains(id));
             let (kind, tcp_recovery_members, udp_recovery_members) =
                 if group.policy == GroupPolicy::Selector {
                     (

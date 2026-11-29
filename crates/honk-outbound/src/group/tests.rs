@@ -2781,6 +2781,7 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     // so the next periodic tick is 3600s away (cannot mask immediate pin wakes).
     let loop_task = alive.spawn_health_check_loop_concurrent(
         Duration::from_secs(3600),
+        Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
     );

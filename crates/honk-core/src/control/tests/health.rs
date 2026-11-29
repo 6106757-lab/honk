@@ -79,7 +79,11 @@ async fn c28_health_reload_retains_old_period_after_rejection() {
     // Measure the period alone: without idle suspension, and without the
     // wake-up probes that marking the group active would queue.
     alive.sync_idle_groups(&[]);
-    let task = alive.spawn_health_check_loop(Duration::from_secs(30), Duration::from_secs(1));
+    let task = alive.spawn_health_check_loop(
+        Duration::from_secs(30),
+        Duration::from_secs(300),
+        Duration::from_secs(1),
+    );
     let first = observations.recv().await.unwrap();
     // Both registered leaves are probed in each cycle.
     observations.recv().await.unwrap();
@@ -656,7 +660,8 @@ async fn control_plane_idle_probe_lifecycle_startup_restore_reload_and_timeout_h
     }
 
     // Startup + cache restore: default/restored pick is unsuspended without
-    // pre-filling trigger_tx, while unselected Selector and idle Score nodes pause.
+    // pre-filling trigger_tx, while unselected Selector nodes pause. Score
+    // members are probed unconditionally (D0) and never pause.
     let mut plane = control_plane(build_config(&[&n_sel1, &n_sel2], &[&n_auto1], Some(1800)));
     let mut trigger_rx = plane
         .alive_set()
@@ -664,7 +669,7 @@ async fn control_plane_idle_probe_lifecycle_startup_restore_reload_and_timeout_h
         .expect("trigger receiver");
     assert!(!plane.alive_set().is_probe_suspended(n_sel1.id));
     assert!(plane.alive_set().is_probe_suspended(n_sel2.id));
-    assert!(plane.alive_set().is_probe_suspended(n_auto1.id));
+    assert!(!plane.alive_set().is_probe_suspended(n_auto1.id));
     assert!(trigger_rx.try_recv().is_err());
 
     plane.init_cache_db(Some(state), None).await;
@@ -691,9 +696,10 @@ async fn control_plane_idle_probe_lifecycle_startup_restore_reload_and_timeout_h
         assert!(!reload.is_finished(), "reload exited before publication");
         tokio::task::yield_now().await;
     }
-    // Already published before warm coordinators run: new idle node is suspended,
-    // and newly active Selector fallback `sel1` is unsuspended and woken.
-    assert!(plane.alive_set().is_probe_suspended(n_new.id));
+    // Already published before warm coordinators run: the new Score node is
+    // probed unconditionally (D0), and newly active Selector fallback `sel1`
+    // is unsuspended and woken.
+    assert!(!plane.alive_set().is_probe_suspended(n_new.id));
     assert!(!plane.alive_set().is_probe_suspended(n_sel1.id));
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), trigger_rx.recv())
@@ -832,8 +838,10 @@ async fn control_plane_selector_isolates_unselected_members_and_registers_recove
         std::collections::HashSet::from([p_direct.id, jp1.id])
     );
 
-    // Real ControlPlane: selecting through active Selector keeps unselected direct
-    // members and unselected automatic subgroups suspended.
+    // Real ControlPlane: selecting through active Selector keeps unselected
+    // direct members suspended. Members shared with a non-URLTest Automatic
+    // group are probed unconditionally (D0) and never suspend, even while
+    // every group they belong to is idle.
     let plane = control_plane(config);
     assert_eq!(
         plane
@@ -844,7 +852,10 @@ async fn control_plane_selector_isolates_unselected_members_and_registers_recove
         Some(sel_a.id)
     );
     assert!(!plane.alive_set().is_probe_suspended(sel_a.id));
-    for suspended in [sel_b.id, hk_tcp_only.id, hk_udp.id, jp1.id, p_direct.id] {
+    assert!(!plane.alive_set().is_probe_suspended(hk_tcp_only.id));
+    assert!(!plane.alive_set().is_probe_suspended(hk_udp.id));
+    assert!(!plane.alive_set().is_probe_suspended(jp1.id));
+    for suspended in [sel_b.id, p_direct.id] {
         assert!(plane.alive_set().is_probe_suspended(suspended));
     }
     assert!(plane.alive_set().is_group_idle("auto_hk"));
@@ -870,9 +881,78 @@ async fn control_plane_selector_isolates_unselected_members_and_registers_recove
     );
     assert!(!plane.alive_set().is_group_idle("auto_jp"));
     assert!(!plane.alive_set().is_probe_suspended(jp1.id));
-    for suspended in [sel_a.id, sel_b.id, hk_tcp_only.id, hk_udp.id, p_direct.id] {
+    for suspended in [sel_a.id, sel_b.id, p_direct.id] {
         assert!(plane.alive_set().is_probe_suspended(suspended));
     }
+}
+
+#[tokio::test]
+async fn automatic_shared_nodes_are_probed_unconditionally() {
+    use honk_config::group::{Group, GroupPolicy};
+
+    let a = canonical_socks5("a", "127.0.0.1", 2211, None);
+    let b = canonical_socks5("b", "127.0.0.1", 2212, None);
+    let c = canonical_socks5("c", "127.0.0.1", 2213, None);
+    let d = canonical_socks5("d", "127.0.0.1", 2214, None);
+    let mut config = Config::default();
+    config.global.nfqueue_enable = false;
+    config.ensure_builtin_nodes();
+    config
+        .nodes
+        .extend([a.clone(), b.clone(), c.clone(), d.clone()]);
+    config.groups = vec![
+        Group {
+            name: "fb".into(),
+            policy: GroupPolicy::Fallback,
+            nodes: vec![a.id],
+            ..Default::default()
+        },
+        Group {
+            name: "ut".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![a.id, b.id, c.id],
+            ..Default::default()
+        },
+        Group {
+            name: "sel".into(),
+            policy: GroupPolicy::Selector,
+            nodes: vec![c.id, d.id],
+            default: Some("d".into()),
+            ..Default::default()
+        },
+    ];
+
+    // Registration level: the Automatic-shared leaf `a` is excluded from
+    // every entry's members, while recovery leaves are untouched.
+    let regs = super::super::reload::idle_group_registrations(&config);
+    let by_name = |name: &str| regs.iter().find(|r| r.name == name).unwrap();
+    assert!(by_name("fb").members.is_empty());
+    assert_eq!(by_name("fb").tcp_recovery_members, vec![a.id]);
+    assert_eq!(
+        by_name("ut")
+            .members
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([b.id, c.id])
+    );
+    assert_eq!(
+        by_name("sel")
+            .members
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([c.id, d.id])
+    );
+
+    // Suspension level: `a` is probed unconditionally even though every
+    // group it belongs to is idle; URLTest-only `b` and Selector-held `c`
+    // stay suspended; the Selector pick `d` is not suspended.
+    let plane = control_plane(config);
+    assert!(!plane.alive_set().is_probe_suspended(a.id));
+    assert!(plane.alive_set().is_probe_suspended(b.id));
+    assert!(plane.alive_set().is_probe_suspended(c.id));
+    assert!(!plane.alive_set().is_probe_suspended(d.id));
 }
 
 #[tokio::test]
@@ -955,7 +1035,10 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
             .reload_runtime_config(config.clone(), Default::default())
             .await
     );
-    assert!(plane.alive_set().is_probe_suspended(a1.id));
+    // Score members are probed unconditionally (D0), so `a1` never suspends;
+    // the override below therefore cannot change its suspension, only the
+    // selection it pins.
+    assert!(!plane.alive_set().is_probe_suspended(a1.id));
 
     plane
         .group_manager()
@@ -1004,7 +1087,7 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
             .read()
             .has_override("auto", honk_outbound::group::SelectionNetwork::Tcp)
     );
-    assert!(plane.alive_set().is_probe_suspended(a1.id));
+    assert!(!plane.alive_set().is_probe_suspended(a1.id));
     assert!(callback_fired.load(Ordering::Acquire));
     assert!(
         config_unlocked.load(Ordering::Acquire),

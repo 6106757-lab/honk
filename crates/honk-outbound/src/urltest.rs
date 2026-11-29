@@ -6,8 +6,9 @@
 //! Every protocol therefore reports the same "already-warm node" latency —
 //! the number real traffic pays through the connection pool. A second request
 //! whose transport fails or times out falls back to the first exchange's time;
-//! rejected response heads and bad decoded status codes never do. Successful measurements
-//! feed the node's latency history in [`AliveDialerSet`].
+//! rejected response heads and bad decoded status codes never do. Successful direct measurements
+//! feed the node's latency history in [`AliveDialerSet`]; a group measurement
+//! taken through a group front is returned to the caller, never recorded.
 //! An arbitrary measurement failure does not alter real dial failure streaks
 //! or establish a node-wide outage; configured health probes own liveness.
 //!
@@ -639,7 +640,9 @@ fn https_connector() -> anyhow::Result<crate::tls::TlsConnector> {
 
 /// Measure every member of a group concurrently (at most
 /// [`URLTEST_MAX_CONCURRENT`] at a time) and fold the results into the
-/// alive set: successes record measured TCP latency. An arbitrary measurement
+/// alive set: direct successes record measured TCP latency. A measurement
+/// taken through a group front is returned to the caller but never recorded:
+/// that latency belongs to the fronted path, not to the node. An arbitrary measurement
 /// target failing does not establish a real dial failure or node-wide outage.
 ///
 /// Returns one `(node_name, result)` entry per member, in member order.
@@ -684,6 +687,10 @@ async fn urltest_group_impl(
     let timeout = urltest_timeout(timeout);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
     let url = url.to_string();
+    // The group front is not the node's own path: the caller passes it in
+    // here, while the node's own front is merged one layer down. Capture
+    // the flag before the detour moves into the per-member tasks.
+    let direct = detour.is_none();
     let mut join_set = tokio::task::JoinSet::new();
     for node in members {
         let node = node.clone();
@@ -719,7 +726,9 @@ async fn urltest_group_impl(
                 }
                 None => Err(anyhow!("no handler for protocol {:?}", node.protocol())),
             };
-            if let Ok(latency) = &result {
+            if let Ok(latency) = &result
+                && direct
+            {
                 alive_set.record_probe_latency(node.id, ProbeDomain::Tcp, IpVersion::V4, *latency);
             }
             (node.name.clone(), result)

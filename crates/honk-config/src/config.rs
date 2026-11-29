@@ -112,6 +112,10 @@ pub struct GlobalConfig {
     pub udp_check_dns: Vec<String>,
     #[serde(default = "default_check_interval_secs")]
     pub check_interval_secs: u64,
+    /// Full latency sweep cadence: every node is probed on TCP even when
+    /// its groups are idle. Restart-required, like `check_interval`.
+    #[serde(default = "default_latency_check_interval_secs")]
+    pub latency_check_interval_secs: u64,
     #[serde(default = "default_check_tolerance_ms")]
     pub check_tolerance_ms: u64,
     #[serde(default = "default_dial_mode")]
@@ -351,6 +355,9 @@ fn default_udp_check_dns() -> Vec<String> {
 fn default_check_interval_secs() -> u64 {
     30
 }
+fn default_latency_check_interval_secs() -> u64 {
+    300
+}
 fn default_check_tolerance_ms() -> u64 {
     50
 }
@@ -427,6 +434,7 @@ impl Default for GlobalConfig {
             tcp_check_http_method: default_tcp_check_http_method(),
             udp_check_dns: default_udp_check_dns(),
             check_interval_secs: default_check_interval_secs(),
+            latency_check_interval_secs: default_latency_check_interval_secs(),
             check_tolerance_ms: default_check_tolerance_ms(),
             dial_mode: default_dial_mode(),
             masque_tunnel_mode: default_masque_tunnel_mode(),
@@ -964,6 +972,14 @@ impl Config {
                 SettingPath::new("global").field("check_interval"),
                 "invalid-config-value",
                 "check_interval must be a positive duration",
+            ));
+        }
+        if self.global.latency_check_interval_secs == 0 {
+            return Err(config_validation_error(
+                source,
+                SettingPath::new("global").field("latency_check_interval"),
+                "invalid-config-value",
+                "latency_check_interval must be a positive duration",
             ));
         }
         if self.global.tproxy_mark != default_tproxy_mark() {
@@ -1881,6 +1897,17 @@ mod builtin_nodes_tests {
         assert!(
             error.to_string().contains("global.check_interval"),
             "validation error must identify global.check_interval: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_latency_check_interval() {
+        let mut config = Config::default();
+        config.global.latency_check_interval_secs = 0;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("global.latency_check_interval"),
+            "validation error must identify global.latency_check_interval: {error}"
         );
     }
 

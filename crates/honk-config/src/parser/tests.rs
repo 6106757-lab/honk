@@ -1186,6 +1186,7 @@ global {
     tcp_check_http_method: HEAD
     udp_check_dns: 'dns.google:53,8.8.8.8'
     check_interval: 30s
+    latency_check_interval: 90s
     check_tolerance: 50ms
     dial_mode: domain
     allow_insecure: false
@@ -1205,6 +1206,7 @@ global {
         assert_eq!(config.global.tproxy_port, 12345);
         assert!(config.global.tproxy_port_protect);
         assert_eq!(config.global.check_interval_secs, 30);
+        assert_eq!(config.global.latency_check_interval_secs, 90);
         assert_eq!(config.global.check_tolerance_ms, 50);
         assert_eq!(config.global.sniffing_timeout_ms, 30);
     }
@@ -2729,6 +2731,12 @@ fn test_unparseable_so_mark_uses_the_fallback_and_returns_a_diagnostic() {
 }
 
 #[test]
+fn test_latency_check_interval_defaults_to_300s() {
+    let config = parse_dae_config("global {\n    check_interval: 30s\n}\n").unwrap();
+    assert_eq!(config.global.latency_check_interval_secs, 300);
+}
+
+#[test]
 fn test_unparseable_second_durations_use_the_fallback_and_return_diagnostics() {
     for value in ["soon", "1.5s"] {
         let mut diagnostics = Vec::new();
@@ -2745,6 +2753,23 @@ fn test_unparseable_second_durations_use_the_fallback_and_return_diagnostics() {
         );
         assert_eq!(diagnostics[0].setting, "global.check_interval");
         assert_eq!(config.global.check_interval_secs, 0);
+    }
+
+    for value in ["soon", "1.5s"] {
+        let mut diagnostics = Vec::new();
+        let config = parse_dae_config_with_diagnostics(
+            &format!("global {{\n    latency_check_interval: {value}\n}}"),
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "latency_check_interval={value}: {diagnostics:?}"
+        );
+        assert_eq!(diagnostics[0].setting, "global.latency_check_interval");
+        assert_eq!(config.global.latency_check_interval_secs, 0);
     }
 
     let mut diagnostics = Vec::new();

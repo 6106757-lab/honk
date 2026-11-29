@@ -744,6 +744,15 @@ impl ControlPlane {
                 // Publish its idle/probe state under the same fence as the runtime swap
                 // so newly registered idle nodes are suspended at once; the deferred
                 // wake runs after the fence (see the `probe_wake.wake()` below).
+                // Invalidate the probe epoch before that sync re-arms it: the sync
+                // resets the epoch, so invalidating after it left the epoch empty
+                // and silently dropped every manual probe's retention after the
+                // first reload. Capture resumes only once the sync installs the
+                // accepted targets.
+                #[cfg(feature = "native-api")]
+                if self.native.is_some() {
+                    self.alive_set.invalidate_group_health_observations();
+                }
                 let probe_wake = publish_group_probe_state(
                     &self.alive_set,
                     &new_group_manager,
@@ -809,7 +818,6 @@ impl ControlPlane {
                     active_diagnostics.buckets.apply(diagnostic_update);
                     #[cfg(feature = "native-api")]
                     if let Some(native) = &self.native {
-                        self.alive_set.invalidate_group_health_observations();
                         if replaces_sources && let Some(owner) = &self.native_owner {
                             owner.activate(&config_guard);
                         }

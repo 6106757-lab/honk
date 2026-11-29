@@ -147,6 +147,14 @@ fn effective_group_detour<'a>(
     None
 }
 
+/// Whether a group's flows ride a front: its own `detour:`, or one inherited
+/// from a nested group it draws members from. An explicit `direct` counts —
+/// the group names a front even though the path is direct. The latency sweep
+/// uses this to decide which groups get their group observations refreshed.
+pub(crate) fn group_has_detour(config: &honk_config::Config, group_name: &str) -> bool {
+    effective_group_detour(config, group_name).is_some()
+}
+
 /// The path a group asks its members to leave through, when one applies.
 ///
 /// A group resolves to a node only once a flow arrives, so its detour cannot
@@ -930,5 +938,34 @@ mod tests {
             ..Default::default()
         });
         assert!(detour_of_group(&config, "wallet").is_none());
+    }
+
+    /// The sweep's front-group predicate: explicit, inherited, and `direct`
+    /// fronts count; a group with no front — and an unknown name — does not.
+    #[test]
+    fn group_has_detour_covers_explicit_inherited_and_direct_fronts() {
+        let mut config = group_named("fronted", Some("front"));
+        config.groups.push(honk_config::group::Group {
+            name: "plain".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            ..Default::default()
+        });
+        config.groups.push(honk_config::group::Group {
+            name: "child".into(),
+            groups: vec!["fronted".into()],
+            policy: honk_config::group::GroupPolicy::Selector,
+            ..Default::default()
+        });
+        config.groups.push(honk_config::group::Group {
+            name: "directed".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            detour: Some("direct".into()),
+            ..Default::default()
+        });
+        assert!(group_has_detour(&config, "fronted"));
+        assert!(!group_has_detour(&config, "plain"));
+        assert!(group_has_detour(&config, "child"));
+        assert!(group_has_detour(&config, "directed"));
+        assert!(!group_has_detour(&config, "missing"));
     }
 }
