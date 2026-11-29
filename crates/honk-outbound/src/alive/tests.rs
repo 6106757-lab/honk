@@ -3086,6 +3086,66 @@ async fn full_latency_sweep_probes_suspended_nodes() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn startup_latency_sweep_probes_suspended_node_before_first_interval() {
+    // The slow sweep must run once at startup: a node suspended from the
+    // regular cycle (URLTest-only) gains a latency record within seconds of
+    // the health loop starting, not after one full latency_check_interval.
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    let node = id(303);
+    set.register_node(node, "suspended".into(), "127.0.0.1:1".into());
+    set.sync_idle_groups(&[idle_reg(
+        "g_idle",
+        vec![node],
+        Some(Duration::from_secs(3600)),
+        IdleGroupKind::Automatic,
+    )]);
+    assert!(set.is_probe_suspended(node));
+
+    // Both intervals are one hour: without a startup sweep nothing would
+    // probe this node for 3600s of simulated time, so the 5s poll budget
+    // below is far inside the discriminating window.
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+    );
+    let mut recorded = false;
+    for _ in 0..50 {
+        if set
+            .get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some()
+        {
+            recorded = true;
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+    assert!(
+        recorded,
+        "startup sweep must record latency for the suspended node \
+         well before one latency_check_interval"
+    );
+    assert_eq!(
+        calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![node]
+    );
+}
+
 #[tokio::test]
 async fn full_health_cycle_skips_suspended_nodes() {
     let set = Arc::new(AliveDialerSet::new());
