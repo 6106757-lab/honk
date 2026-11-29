@@ -753,6 +753,7 @@ async fn front_group_refresh_writes_group_observations_only_for_front_groups() {
     let retained = state.alive_set.group_health_observations(fronted);
     assert_eq!(retained.len(), 1);
     assert!(retained[0].observation.latency.is_some());
+    assert_eq!(retained[0].observation.warmth, HealthWarmth::Warm);
     assert_eq!(retained[0].member_id, member.id);
     assert_eq!(*front_targets.lock().unwrap(), vec![vless_addr]);
     // Catalog-visible: the panel reads group health from this projection,
@@ -771,6 +772,7 @@ async fn front_group_refresh_writes_group_observations_only_for_front_groups() {
     assert_eq!(health.len(), 1);
     assert_eq!(health[0]["state"], "healthy");
     assert_eq!(health[0]["measurement"], "http_headers");
+    assert_eq!(health[0]["warmth"], "warm");
     assert!(health[0]["latency_ms"].is_number());
     assert_eq!(health[0]["member_id"], member.id.to_string());
     // The group probe must not leak into the node collections.
