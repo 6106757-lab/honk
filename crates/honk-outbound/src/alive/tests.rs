@@ -3086,6 +3086,66 @@ async fn full_latency_sweep_probes_suspended_nodes() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn startup_latency_sweep_probes_suspended_node_before_first_interval() {
+    // The slow sweep must run once at startup: a node suspended from the
+    // regular cycle (URLTest-only) gains a latency record within seconds of
+    // the health loop starting, not after one full latency_check_interval.
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    let node = id(303);
+    set.register_node(node, "suspended".into(), "127.0.0.1:1".into());
+    set.sync_idle_groups(&[idle_reg(
+        "g_idle",
+        vec![node],
+        Some(Duration::from_secs(3600)),
+        IdleGroupKind::Automatic,
+    )]);
+    assert!(set.is_probe_suspended(node));
+
+    // Both intervals are one hour: without a startup sweep nothing would
+    // probe this node for 3600s of simulated time, so the 5s poll budget
+    // below is far inside the discriminating window.
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+    );
+    let mut recorded = false;
+    for _ in 0..50 {
+        if set
+            .get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some()
+        {
+            recorded = true;
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+    assert!(
+        recorded,
+        "startup sweep must record latency for the suspended node \
+         well before one latency_check_interval"
+    );
+    assert_eq!(
+        calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![node]
+    );
+}
+
 #[tokio::test]
 async fn full_health_cycle_skips_suspended_nodes() {
     let set = Arc::new(AliveDialerSet::new());
@@ -3429,7 +3489,29 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
         Duration::from_secs(1),
         2,
     );
-    // Advance past initial stagger jitter while idle so periodic ticker is 3600s away.
+    // Let the loop start so the startup sweep runs; its calls are drained
+    // below. The regular ticker's first tick (stagger jitter 0..5s after
+    // loop start) lands in the next window.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    // The startup sweep has probed by now; drain its calls so the assertions
+    // below measure only the wake behavior, not the sweep.
+    calls.lock().clear();
+    // Advance again: the regular cycle's first tick fires inside this window
+    // and re-probes the one non-suspended node once — a success leaves it
+    // due again (reset_on_success sets cooldown_until to now) — while the
+    // suspended direct_member stays untouched. Pin that single first-tick
+    // probe explicitly.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        calls.lock().clone(),
+        vec![(sub_leaf, "http://127.0.0.1/global".to_string())],
+        "only the regular cycle's first tick may probe while the group stays idle"
+    );
+    calls.lock().clear();
+    // Past every first tick (regular, recovery, latency), nothing more may
+    // probe while the group stays idle.
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
     assert!(calls.lock().is_empty());
@@ -3708,6 +3790,12 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
         Duration::from_secs(1),
         2,
     );
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    // The startup sweep has probed by now; drain its calls so the assertions
+    // below measure only the wake/recovery behavior, not the sweep.
+    calls.lock().clear();
+    // Advance again: nothing more may probe while the groups stay idle.
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
     assert!(calls.lock().is_empty());

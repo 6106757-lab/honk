@@ -749,8 +749,8 @@ impl AliveDialerSet {
     /// pools. Triggered work is node-deduplicated; full periodic cycles and
     /// dead-node recovery checks remain independently scheduled. A slow
     /// `latency_interval` ticker additionally sweeps every registered node
-    /// regardless of idle suspension (see
-    /// [`Self::run_full_latency_sweep_concurrent`]).
+    /// regardless of idle suspension, once at startup and then every interval
+    /// (see [`Self::run_full_latency_sweep_concurrent`]).
     pub fn spawn_health_check_loop_concurrent(
         self: &Arc<Self>,
         interval: Duration,
@@ -789,13 +789,14 @@ impl AliveDialerSet {
             recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Full latency sweeps ignore idle suspension, so they run on
             // their own slow cadence instead of counting full cycles.
-            // A zero interval cannot come from config (validated positive);
-            // clamp defensively so a direct caller cannot panic the ticker.
+            // The first tick fires at startup so URLTest-only nodes gain a
+            // latency record immediately instead of waiting out a whole
+            // interval after a restart. A zero interval cannot come from
+            // config (validated positive); clamp defensively so a direct
+            // caller cannot panic the ticker.
             let latency_interval = latency_interval.max(Duration::from_secs(1));
-            let mut latency_ticker = tokio::time::interval_at(
-                tokio::time::Instant::now() + latency_interval,
-                latency_interval,
-            );
+            let mut latency_ticker =
+                tokio::time::interval_at(tokio::time::Instant::now(), latency_interval);
             latency_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if *mode.borrow_and_update() != HealthMode::Running {
