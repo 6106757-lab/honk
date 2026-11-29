@@ -1,7 +1,9 @@
 use super::http::ProxyHttpProber;
 use super::*;
 use crate::control::tests::support::{UdpTestHandler, UdpTestMode, udp_test_node};
-use honk_outbound::alive::{HealthState, HealthWarmth, HttpProbeResult, HttpProber, UdpProber};
+use honk_outbound::alive::{
+    HealthMeasurement, HealthState, HealthWarmth, HttpProbeResult, HttpProber, UdpProber,
+};
 use honk_outbound::proxy::{
     ProtocolEntry, ProxyStream, TcpOutbound, WarmRequirement, WarmableOutbound,
 };
@@ -401,6 +403,60 @@ async fn c27_http_rejects_invalid_nodes_before_dial() {
             captured.lock().unwrap().is_none(),
             "invalid node reached TCP dial"
         );
+    }
+}
+
+#[tokio::test]
+async fn invalid_node_runtime_failure_records_unavailable_observation() {
+    for node in invalid_probe_nodes() {
+        let original = udp_test_node();
+        let generation = Arc::new(parking_lot::RwLock::new(Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[original]).unwrap(),
+        )));
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let mut registry = ProxyRegistry::new();
+        registry.register(honk_outbound::proxy::ProtocolEntry::new(
+            node.protocol(),
+            Arc::new(UdpTestHandler {
+                mode: UdpTestMode::TcpCaptureTarget(captured.clone()),
+            }),
+        ));
+        let config = Config {
+            nodes: vec![node.clone()],
+            ..Config::default()
+        };
+        let manager = Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+            &[],
+            &[],
+        ))));
+        let prober = ProxyHttpProber::new(
+            Arc::new(RwLock::new(Arc::new(config))),
+            Arc::new(registry),
+            generation,
+            "HEAD".into(),
+            manager,
+        );
+        let result = prober
+            .probe_http(
+                node.id,
+                "127.0.0.1:9".parse().unwrap(),
+                "http://127.0.0.1:9/",
+                Duration::from_millis(50),
+                honk_outbound::alive::ProbeCancellation::default(),
+            )
+            .await;
+        assert!(matches!(result.result, HttpProbeResult::SetupFailure(_)));
+        assert!(
+            captured.lock().unwrap().is_none(),
+            "invalid node reached TCP dial"
+        );
+        let observation = result
+            .observation
+            .expect("invalid node must carry an unavailable observation");
+        assert_eq!(observation.state, HealthState::Unavailable);
+        assert_eq!(observation.measurement, HealthMeasurement::HttpHeaders);
+        assert_eq!(observation.warmth, HealthWarmth::Unknown);
+        assert_eq!(observation.latency, None);
     }
 }
 

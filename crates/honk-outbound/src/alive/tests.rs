@@ -817,6 +817,39 @@ impl HttpProber for ObservationHttpProber {
     }
 }
 
+/// Returns a setup failure that still carries an unavailable observation,
+/// the shape the real `ProxyHttpProber` returns for a node that fails
+/// admission (see `invalid_node_runtime_failure_records_unavailable_observation`).
+struct SetupFailureObservationProber;
+
+impl HttpProber for SetupFailureObservationProber {
+    fn probe_http(
+        &self,
+        _node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        _cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        Box::pin(async move {
+            HttpProbeOutcome {
+                result: HttpProbeResult::SetupFailure("invalid node for health probe".into()),
+                observation: Some(HealthObservation::probe(
+                    ProbeDomain::Tcp,
+                    HealthMeasurement::HttpHeaders,
+                    if addr.is_ipv4() {
+                        IpVersion::V4
+                    } else {
+                        IpVersion::V6
+                    },
+                    None,
+                    std::time::SystemTime::now(),
+                )),
+            }
+        })
+    }
+}
+
 #[tokio::test]
 async fn invalid_http_check_url_falls_back_before_probe_cycles() {
     let set = AliveDialerSet::new();
@@ -881,6 +914,37 @@ async fn warm_http_probe_is_the_only_result_recorded_as_latency() {
             "periodic probe failure must not become a dial-failure strike"
         );
     }
+}
+
+#[tokio::test]
+async fn setup_failure_with_observation_is_recorded() {
+    let set = AliveDialerSet::new();
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.enable_health_history();
+    // Age the node out of the registration grace period so failures count.
+    set.node_registered_at
+        .write()
+        .insert(id(1), Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(SetupFailureObservationProber),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    assert!(!set.probe_node(id(1), Duration::from_millis(200)).await);
+    assert!(
+        set.health_observations(id(1))
+            .iter()
+            .any(|observation| observation.state == HealthState::Unavailable),
+        "a setup failure carrying an observation must be recorded"
+    );
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| !record.success),
+        "a setup failure must still advance the legacy failure count"
+    );
 }
 
 #[tokio::test]
