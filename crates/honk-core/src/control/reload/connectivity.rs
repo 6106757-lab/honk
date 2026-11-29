@@ -66,27 +66,21 @@ pub(in crate::control) fn grouped_node_ids(config: &Config) -> Vec<uuid::Uuid> {
         .collect()
 }
 
-/// Nodes reachable through group membership or explicit finals are probed
-/// for alive display and recovery, including Selector leaves. Ungrouped
-/// nodes are skipped unless no reachable leaves exist.
+/// Every configured node except the built-in direct/block nodes registers
+/// for health checks: the latency sweep is what keeps every panel node
+/// covered, so registration must not depend on group membership. The
+/// health-check cycle skips ungrouped nodes separately.
 /// Returns `(NodeId, node name, address)` triples.
 pub(in crate::control) fn health_check_targets(
     config: &Config,
 ) -> Vec<(uuid::Uuid, String, String)> {
-    let by_name = groups_by_name(config);
-    let group_node_ids: std::collections::BTreeSet<uuid::Uuid> = config
-        .groups
-        .iter()
-        .flat_map(|g| {
-            let mut ids = std::collections::BTreeSet::new();
-            collect_group_leaf_ids(g, config, &by_name, 0, &mut Vec::new(), &mut ids);
-            ids
-        })
-        .collect();
     config
         .nodes
         .iter()
-        .filter(|n| group_node_ids.is_empty() || group_node_ids.contains(&n.id))
+        .filter(|n| {
+            n.id != honk_config::config::DIRECT_NODE_ID
+                && n.id != honk_config::config::BLOCK_NODE_ID
+        })
         .map(|n| (n.id, n.name.clone(), n.address.clone()))
         .collect()
 }
@@ -442,8 +436,8 @@ impl ControlPlane {
     /// name (choices whose group or selected node vanished are dropped);
     /// choices kept in the state db survive because every change is persisted
     /// at set time, so no restore runs here. The alive set's
-    /// health-check registrations and group idle-probe table are refreshed to
-    /// match the new group membership, and the node → eBPF outbound id map
+    /// health-check registrations and group idle-probe table are refreshed
+    /// from the new config, and the node → eBPF outbound id map
     /// (`outbound_id_map`, already refreshed by the reload path) is built
     /// from the same config, keeping the two consistent.
     pub async fn reload_group_manager(&self) {
@@ -477,8 +471,8 @@ impl ControlPlane {
                 db_cb.save_network_selector(group, network, member);
             })));
         }
-        // Refresh health-check registrations and the group idle-probe table to
-        // match the new group membership. The idle probe state is published
+        // Refresh health-check registrations and the group idle-probe table
+        // from the new config. The idle probe state is published
         // atomically under the manager guard; the deferred wake runs after it.
         let config = self.config.read().await;
         let (added, removed) = sync_health_check_nodes(&self.alive_set, &config);

@@ -88,11 +88,13 @@ impl ControlPlane {
         // URL tests still measure their requested URL.
         let direct_target = direct_check_addr(&config.global.bootstrap_resolver);
         alive_set.set_direct_check_addr(direct_target.clone());
-        // Register health checks per the config's group membership; reload
-        // re-runs the same sync via `reload_group_manager`.
+        // Every configured node except the built-ins registers: the latency
+        // sweep covers display for all of them, while the health-check cycle
+        // only probes nodes that belong to a group. Reload re-runs the same
+        // sync via `reload_group_manager`.
         let (added, _) = sync_health_check_nodes(&alive_set, &config);
         info!(
-            "Registered {}/{} nodes for health check ({} skipped: not in any group)",
+            "Registered {}/{} nodes for health check ({} skipped: built-in direct/block)",
             added,
             config.nodes.len(),
             config.nodes.len().saturating_sub(added),
