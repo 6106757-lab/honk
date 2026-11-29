@@ -719,21 +719,33 @@ async fn front_group_refresh_writes_group_observations_only_for_front_groups() {
     let state = state(config).await;
     let identity = state.observation.core.catalog.snapshot();
     let (_stop, receiver) = watch::channel(false);
-    // Serve exactly one HTTP probe while the driver runs; the peer side is
-    // bounded so a driver that never connects fails the test instead of
-    // hanging it.
-    let (_, served) = tokio::join!(
-        run_front_group_refresh(&state, receiver),
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let (mut socket, _) = listener.accept().await.unwrap();
+    // Keep serving HTTP probes while the sweep runs: the fronted group is
+    // probed once, and a predicate regression would probe the front-free
+    // group too, so the server must stay alive for both. Count each
+    // connection right after `accept` (before reading headers), so even a
+    // probe that never completes its HTTP exchange is counted.
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served_for_server = served.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            served_for_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             receive_headers(&mut socket).await;
             socket
                 .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
                 .await
                 .unwrap();
-        })
+        }
+    });
+    run_front_group_refresh(&state, receiver).await;
+    server.abort();
+    assert_eq!(
+        served.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the fronted group must be probed"
     );
-    served.expect("the fronted-group probe did not reach the check server");
 
     // T11: the front group's group observations were refreshed by the sweep,
     // and the probe rode the front to reach the member's server.
@@ -782,12 +794,6 @@ async fn front_group_refresh_writes_group_observations_only_for_front_groups() {
     )
     .await;
     assert_eq!(plain_group["runtime"]["health"], json!([]));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err(),
-        "front-free group must not be probed"
-    );
 }
 
 #[tokio::test]
