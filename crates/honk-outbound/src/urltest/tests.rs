@@ -36,6 +36,31 @@ impl TcpOutbound for MockHandler {
     }
 }
 
+/// Mock handler that panics while dialling the node named "panic", so a
+/// group probe can lose one member task to a panic.
+struct PanickingMemberHandler;
+
+#[async_trait::async_trait]
+impl TcpOutbound for PanickingMemberHandler {
+    async fn dial(
+        &self,
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        if node.name == "panic" {
+            panic!("group member probe panicked");
+        }
+        let stream = tokio::net::TcpStream::connect(target).await?;
+        Ok(ProxyStream {
+            stream: Box::new(stream),
+            target_addr: target,
+            target_domain: target_domain.map(|s| s.to_string()),
+        })
+    }
+}
+
 /// Mock handler that also accepts a detour leg: the default
 /// `dial_runtime_detoured` refuses, but detour-capable protocols (SS TCP,
 /// VLESS, ...) open the leg through the front. The gate under test is keyed
@@ -1020,6 +1045,49 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
         alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);
         assert!(alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
     }
+}
+
+/// A group member whose probe task panics must not fail the shared health
+/// mode: the surviving member's result stays, and health checks keep working.
+#[tokio::test]
+async fn group_probe_member_panic_does_not_fail_health_mode() {
+    let addr = spawn_mock_http_server().await;
+    let url = format!("http://{addr}/");
+    let mut registry = ProxyRegistry::new();
+    registry.register(crate::proxy::ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(PanickingMemberHandler),
+    ));
+    let registry = Arc::new(registry);
+    let alive_set = Arc::new(AliveDialerSet::new());
+    let members = vec![make_node("good"), make_node("panic")];
+    let runtime = Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&members).unwrap());
+    // A real shared cancel: `Default::default()` carries no health mode,
+    // so a cleanup failure through it would be a no-op and the bug
+    // unobservable.
+    let cancel = alive_set.acquire_health_probe().unwrap().cancellation();
+    let results = urltest_group_impl(
+        &members,
+        &runtime,
+        &registry,
+        &alive_set,
+        &url,
+        Duration::from_secs(5),
+        None,
+        cancel,
+        None,
+    )
+    .await;
+    assert!(
+        results
+            .iter()
+            .any(|(name, result)| name == "good" && result.is_ok()),
+        "the surviving member's result must still be collected: {results:?}"
+    );
+    assert!(
+        alive_set.acquire_health_probe().is_ok(),
+        "a panicking group member must not fail the shared health mode"
+    );
 }
 
 /// T7: a Clash group delay measured through a group front returns its

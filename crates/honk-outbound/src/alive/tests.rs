@@ -240,6 +240,54 @@ async fn health_cycle_with_unresolvable_check_url_records_nothing_and_leaves_sta
     );
 }
 
+#[tokio::test]
+async fn health_cycle_survives_panicking_probe_task() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "panic".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "ok".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Panic),
+            (id(2), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+    assert!(
+        !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "the surviving node must still be probed after a sibling panics"
+    );
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a panicking probe task must not stop the health loop"
+    );
+    // A second cycle proves the loop is still alive, not just unflagged.
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .len()
+            >= 2,
+        "the surviving node must be probed again on the next cycle"
+    );
+}
+
+#[tokio::test]
+async fn external_probe_panic_does_not_stop_health_checks() {
+    let set = Arc::new(AliveDialerSet::new());
+    let first: Result<(), HealthCheckError> = set
+        .run_external_probe(|_| async { panic!("external probe panicked") })
+        .await;
+    assert_eq!(first, Err(HealthCheckError::WorkerFailed));
+    assert_eq!(set.run_external_probe(|_| async { 1 }).await, Ok(1));
+}
+
 #[test]
 fn test_alive_set_basic() {
     let set = AliveDialerSet::new();
@@ -901,6 +949,71 @@ impl HttpProber for DelayedHttpProber {
                 observation,
             }
         })
+    }
+}
+
+/// Dispatches per-node probe behaviour by node id, for tests that need one
+/// node to panic (or hang) while another succeeds in the same cycle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectiveBehavior {
+    Panic,
+    Succeed(Duration),
+    Hang,
+}
+
+struct SelectiveHttpProber {
+    behaviors: std::sync::Mutex<std::collections::HashMap<Uuid, SelectiveBehavior>>,
+}
+
+impl SelectiveHttpProber {
+    fn new(behaviors: [(Uuid, SelectiveBehavior); 2]) -> Self {
+        Self {
+            behaviors: std::sync::Mutex::new(behaviors.into_iter().collect()),
+        }
+    }
+}
+
+impl HttpProber for SelectiveHttpProber {
+    fn probe_http(
+        &self,
+        node_id: Uuid,
+        addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: Duration,
+        cancel: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+        let behavior = self
+            .behaviors
+            .lock()
+            .unwrap()
+            .get(&node_id)
+            .copied()
+            .unwrap_or(SelectiveBehavior::Succeed(Duration::from_millis(7)));
+        match behavior {
+            SelectiveBehavior::Panic => {
+                Box::pin(async move { panic!("selective probe task panicked") })
+            }
+            SelectiveBehavior::Succeed(latency) => Box::pin(async move {
+                HttpProbeOutcome {
+                    result: HttpProbeResult::WarmSuccess(latency),
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        if addr.is_ipv4() {
+                            IpVersion::V4
+                        } else {
+                            IpVersion::V6
+                        },
+                        Some(latency),
+                        std::time::SystemTime::now(),
+                    )),
+                }
+            }),
+            SelectiveBehavior::Hang => Box::pin(async move {
+                cancel.run(std::future::pending::<()>()).await;
+                HttpProbeResult::Cancelled.into()
+            }),
+        }
     }
 }
 
