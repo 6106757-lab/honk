@@ -471,14 +471,30 @@ fn config_validation_error(
 
 /// Walk one detour chain and report the first name that closes a loop.
 ///
-/// `settled` remembers chains that ended without a cycle, so a detour shared
-/// by several nodes is walked once no matter how many of them name it.
+/// A name escapes when a dial starting there can terminate without
+/// re-entering the chain: a group escapes when any one of its outcomes
+/// escapes (a dial takes exactly one member, nested group, fallback, or
+/// own detour), and a node escapes when it has no detour, names `direct`,
+/// or its detour target escapes.
+///
+/// `settled` remembers names already shown to escape under some path, so a
+/// detour shared by several nodes is walked once no matter how many of them
+/// name it. Reuse can only turn a would-be rejection into a load, never the
+/// reverse; a load it causes is backstopped at dial time by the 4-hop
+/// detour depth cap.
+///
+/// With `defer_member_cycles`, group membership may still grow (a
+/// subscription's nodes join only when its provider expands), so member
+/// exhaustion is not judged here: the member loop is skipped and a group
+/// whose known outcomes are all trapped is treated as escaping. Pure
+/// detour-edge cycles are still rejected.
 fn detour_cycle(
     nodes: &[Node],
     groups: &[Group],
     name: &str,
     path: &mut Vec<String>,
     settled: &mut HashSet<String>,
+    defer_member_cycles: bool,
 ) -> Option<String> {
     if path.iter().any(|seen| seen == name) {
         return Some(name.to_string());
@@ -487,33 +503,53 @@ fn detour_cycle(
         return None;
     }
     path.push(name.to_string());
-    // A group reached by any edge carries its members and its detour, so
-    // the chain continues through them exactly as it would through a
-    // member: a group entered through a nested group or a fallback is
-    // expanded the same way as one named by a detour. Members only a filter
-    // expression names need the resolver, which is where the group breaks
-    // its cycles.
+    // A group's outcomes are alternatives, not hops: a dial through the
+    // group takes exactly one of them, so the group traps a dial only when
+    // every outcome is trapped and at least one exists. A member whose
+    // detour names its own group is therefore fine while a sibling member
+    // (or a nested group, fallback, or own detour) escapes the chain.
     if let Some(group) = groups.iter().find(|group| group.name == name) {
+        let mut any_outcome = false;
+        let mut escaped = false;
         for member in group
             .groups
             .iter()
             .chain(group.final_outbound.iter())
             .chain(group.detour.iter())
         {
-            if let Some(cycle) = detour_cycle(nodes, groups, member, path, settled) {
-                return Some(cycle);
+            any_outcome = true;
+            if detour_cycle(nodes, groups, member, path, settled, defer_member_cycles).is_none() {
+                escaped = true;
+                break;
             }
         }
-        for member in &group.nodes {
-            if let Some(node) = nodes.iter().find(|node| node.id == *member)
-                && let Some(cycle) = detour_cycle(nodes, groups, &node.name, path, settled)
-            {
-                return Some(cycle);
+        if !escaped && !defer_member_cycles {
+            for member in &group.nodes {
+                if let Some(node) = nodes.iter().find(|node| node.id == *member) {
+                    any_outcome = true;
+                    if detour_cycle(
+                        nodes,
+                        groups,
+                        &node.name,
+                        path,
+                        settled,
+                        defer_member_cycles,
+                    )
+                    .is_none()
+                    {
+                        escaped = true;
+                        break;
+                    }
+                }
             }
         }
-        settled.insert(name.to_string());
+        if escaped || !any_outcome {
+            settled.insert(name.to_string());
+            path.pop();
+            return None;
+        }
         path.pop();
-        return None;
+        return Some(name.to_string());
     }
     // A node reached by any edge carries whatever its detour names.
     let target = nodes
@@ -523,7 +559,10 @@ fn detour_cycle(
     if let Some(target) = target {
         if matches!(target, Config::BUILTIN_DIRECT_NODE) {
             settled.insert(name.to_string());
-        } else if let Some(cycle) = detour_cycle(nodes, groups, target, path, settled) {
+        } else if let Some(cycle) =
+            detour_cycle(nodes, groups, target, path, settled, defer_member_cycles)
+        {
+            path.pop();
             return Some(cycle);
         } else {
             settled.insert(name.to_string());
@@ -1002,7 +1041,11 @@ impl Config {
             || self.groups.iter().any(|group| group.name == detour)
     }
 
-    fn validate_references_detailed(&self, source: &SourceRef) -> Result<(), DetailedConfigError> {
+    fn validate_references_detailed(
+        &self,
+        source: &SourceRef,
+        defer_member_cycles: bool,
+    ) -> Result<(), DetailedConfigError> {
         const MAX_USER_GROUPS: usize = 0xFC - 2;
         if !self.valid_download_detour(&self.assets.route) {
             return Err(config_validation_error(
@@ -1121,8 +1164,8 @@ impl Config {
             }
         }
         check_outbound(&self.routing.default_outbound, None)?;
-        self.validate_node_detours_detailed(source)?;
-        self.validate_group_detours_detailed(source)?;
+        self.validate_node_detours_detailed(source, defer_member_cycles)?;
+        self.validate_group_detours_detailed(source, defer_member_cycles)?;
         for (index, subscription) in self.subscriptions.iter().enumerate() {
             if subscription.name.is_empty() {
                 return Err(config_validation_error(
@@ -1179,6 +1222,7 @@ impl Config {
     fn validate_node_detours_detailed(
         &self,
         source: &SourceRef,
+        defer_member_cycles: bool,
     ) -> Result<(), DetailedConfigError> {
         let is_node = |name: &str| {
             self.nodes.iter().any(|node| {
@@ -1229,6 +1273,7 @@ impl Config {
                 &node.name,
                 &mut path,
                 &mut settled,
+                defer_member_cycles,
             )
             .is_some()
             {
@@ -1251,6 +1296,7 @@ impl Config {
     fn validate_group_detours_detailed(
         &self,
         source: &SourceRef,
+        defer_member_cycles: bool,
     ) -> Result<(), DetailedConfigError> {
         let is_node = |name: &str| {
             self.nodes.iter().any(|node| {
@@ -1298,6 +1344,7 @@ impl Config {
                 &group.name,
                 &mut path,
                 &mut settled,
+                defer_member_cycles,
             )
             .is_some()
             {
@@ -1324,7 +1371,11 @@ impl Config {
         self.validate_globals_detailed(&source)?;
         crate::node::validate_node_collection(&self.nodes)?;
         self.validate_reserved_names_detailed(&source)?;
-        self.validate_references_detailed(&source)
+        // A subscription's nodes join only when its provider expands, so
+        // member exhaustion cannot be judged on the operator source alone;
+        // the assembled snapshot re-checks it strictly once membership is
+        // rebuilt.
+        self.validate_references_detailed(&source, !self.subscriptions.is_empty())
     }
 
     /// Validate one entry lifted out of its source.
@@ -1351,7 +1402,9 @@ impl Config {
         self.validate_globals_detailed(&source)?;
         crate::node::validate_node_collection(&self.nodes)?;
         // Provider display names are not operator declarations of reserved builtins.
-        self.validate_references_detailed(&source)?;
+        // Membership was rebuilt before this runs, so member exhaustion is
+        // decidable here even with subscriptions declared.
+        self.validate_references_detailed(&source, false)?;
 
         let node_ids: std::collections::HashSet<_> =
             self.nodes.iter().map(|node| node.id).collect();
@@ -2234,18 +2287,17 @@ mod node_detour_tests {
         assert!(error.contains("detour"), "{error}");
     }
 
-    /// Two groups carrying each other never reach a node.
+    /// Two member-free groups carrying each other never reach a node, so
+    /// their detour ping-pong is still a cycle. (A member that escapes
+    /// would rescue the group; that is the multi-member narrowing.)
     #[test]
     fn a_cycle_of_group_detours_is_rejected() {
         let mut config = Config::default();
         config.ensure_builtin_nodes();
-        config.nodes.push(detour_node("front", 443));
-        let front_id = config.nodes.last().expect("front was just pushed").id;
         for (name, detour) in [("left", "right"), ("right", "left")] {
             config.groups.push(crate::group::Group {
                 name: name.into(),
                 policy: crate::node::GroupPolicy::Selector,
-                nodes: vec![front_id],
                 detour: Some(detour.into()),
                 ..Default::default()
             });

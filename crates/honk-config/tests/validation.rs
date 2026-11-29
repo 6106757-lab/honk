@@ -1038,7 +1038,18 @@ mod detour_cycle_group_members {
         Config,
         group::Group,
         node::{GroupPolicy, Node, OutboundConfig},
+        subscription::Subscription,
     };
+
+    /// A declared-but-unfetched subscription: its nodes have not joined the
+    /// config yet, so member exhaustion cannot be judged at parse time.
+    fn dummy_subscription() -> Subscription {
+        Subscription {
+            name: "sub".into(),
+            url: "https://example.test/feed".into(),
+            ..Default::default()
+        }
+    }
 
     /// A SOCKS5 member node. Each node gets its own port: the derived id
     /// covers address and dial shape but never the name, so two nodes on
@@ -1183,6 +1194,188 @@ mod detour_cycle_group_members {
             ..Default::default()
         };
         let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn member_detour_naming_multi_member_group_loads() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn member_detour_group_with_free_subgroup_member_loads() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        g.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.nodes = vec![n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn member_detour_diamond_group_loads() {
+        let m = member_node("m", Some("H"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let mut h = group("H");
+        h.groups = vec!["G".into()];
+        let mut k = group("K");
+        k.groups = vec!["G".into()];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h, k],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn group_detour_to_multi_member_group_loads() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.detour = Some("H".into());
+        let mut h = group("H");
+        h.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn node_walk_after_trapped_group_outcome_loads() {
+        // Shape A: q -> m -> G, where G also holds the free node n and the
+        // subgroup H, which only points back at G. The walk from m traps H
+        // before n escapes G; the later walk from q re-enters m, so a path
+        // entry leaked by the trapped H walk would reject this config.
+        // Nodes are declared [m, n, q] so m walks first and q last.
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let q = member_node("q", Some("m"), 1082);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        g.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.groups = vec!["G".into()];
+        let config = Config {
+            nodes: vec![m, n, q],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn group_detour_after_trapped_subgroup_outcome_loads() {
+        // Shape E: G1 and G2 both detour to O, where O holds m (-> O) and
+        // the free node n plus the subgroup H, which only points back at O.
+        // The walk from G1 traps H before n escapes O; the walk from G2
+        // re-enters O, so a path entry leaked by the trapped H walk would
+        // reject this config.
+        let m = member_node("m", Some("O"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut o = group("O");
+        o.nodes = vec![m.id, n.id];
+        o.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.groups = vec!["O".into()];
+        let mut g1 = group("G1");
+        g1.detour = Some("O".into());
+        let mut g2 = group("G2");
+        g2.detour = Some("O".into());
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![o, h, g1, g2],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn all_members_chain_nodes_still_rejected() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", Some("G"), 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn subgroup_all_chain_nodes_still_rejected() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", Some("G"), 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        g.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.nodes = vec![n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn member_detour_deferred_while_subscriptions_unexpanded() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            subscriptions: vec![dummy_subscription()],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+        config.validate_assembled().unwrap();
+    }
+
+    #[test]
+    fn all_chain_members_deferred_at_parse_but_rejected_when_assembled() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", Some("G"), 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            subscriptions: vec![dummy_subscription()],
+            ..Default::default()
+        };
+        // Membership may still grow at parse time, so member exhaustion is
+        // not judged yet; once assembled it is, and every member is trapped.
+        config.validate_detailed().unwrap();
+        let error = config.validate_assembled().unwrap_err();
         assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
     }
 }
