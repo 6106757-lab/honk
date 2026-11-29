@@ -14,6 +14,14 @@ pub(super) struct HealthControl {
     failed: bool,
 }
 
+/// Spawn/completion counts shared between a cycle body and its deadline
+/// wrapper, so a truncated cycle can still report how far it got.
+#[derive(Default)]
+struct CycleProgress {
+    spawned: std::sync::atomic::AtomicUsize,
+    completed: std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HealthCheckError {
     #[error("health checks are stopped")]
@@ -290,13 +298,31 @@ impl AliveDialerSet {
         }
     }
 
+    /// Log a cycle cut short by its total deadline, with how far it got.
+    /// The unfinished nodes keep their previous observations and are due
+    /// again next cycle; nothing here is a failure verdict.
+    fn log_cycle_truncated(cycle: &str, progress: &CycleProgress, cycle_deadline: Duration) {
+        let completed = progress
+            .completed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let spawned = progress.spawned.load(std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            "{cycle} cycle exceeded the total deadline ({cycle_deadline:?}); kept {completed} of {spawned} probe results, the rest stay on their previous observations"
+        );
+    }
+
     fn health_worker_failed(&self) {
         self.health_control.lock().failed = true;
         self.health_mode.send_replace(HealthMode::Stopped);
         self.health_changed.notify_waiters();
     }
-    pub async fn run_health_check_cycle(self: &Arc<Self>, timeout: Duration) {
-        self.run_health_check_cycle_concurrent(timeout, 1).await;
+    pub async fn run_health_check_cycle(
+        self: &Arc<Self>,
+        timeout: Duration,
+        cycle_deadline: Duration,
+    ) {
+        self.run_health_check_cycle_concurrent(timeout, 1, cycle_deadline)
+            .await;
     }
 
     /// Probe only dead protocol families whose exponential backoff elapsed.
@@ -308,6 +334,25 @@ impl AliveDialerSet {
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
+    ) {
+        let progress = CycleProgress::default();
+        let truncated = tokio::time::timeout(
+            cycle_deadline,
+            self.run_recovery_check_cycle_inner(timeout, concurrency, &progress),
+        )
+        .await
+        .is_err();
+        if truncated {
+            Self::log_cycle_truncated("recovery", &progress, cycle_deadline);
+        }
+    }
+
+    async fn run_recovery_check_cycle_inner(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        progress: &CycleProgress,
     ) {
         let Ok(permit) = self.acquire_health_probe() else {
             return;
@@ -357,6 +402,9 @@ impl AliveDialerSet {
             if !tcp_due && !udp_due {
                 continue;
             }
+            progress
+                .spawned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let this = self.clone();
             let permit = semaphore.clone();
             join_set.spawn(async move {
@@ -374,10 +422,14 @@ impl AliveDialerSet {
         while let Some(result) = join_set.join_next().await {
             if let Err(error) = result {
                 Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if !cancel.is_cancelled() {
-            self.run_custom_url_recovery_cycle(timeout, concurrency, &cancel)
+            self.run_custom_url_recovery_cycle(timeout, concurrency, &cancel, progress)
                 .await;
         }
     }
@@ -391,6 +443,25 @@ impl AliveDialerSet {
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
+    ) {
+        let progress = CycleProgress::default();
+        let truncated = tokio::time::timeout(
+            cycle_deadline,
+            self.run_full_latency_sweep_inner(timeout, concurrency, &progress),
+        )
+        .await
+        .is_err();
+        if truncated {
+            Self::log_cycle_truncated("latency sweep", &progress, cycle_deadline);
+        }
+    }
+
+    async fn run_full_latency_sweep_inner(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        progress: &CycleProgress,
     ) {
         // Held for the whole sweep so probe accounting outlives the cycle.
         let Ok(_permit) = self.acquire_health_probe() else {
@@ -413,6 +484,9 @@ impl AliveDialerSet {
             if !tcp_due {
                 continue;
             }
+            progress
+                .spawned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let this = self.clone();
             let permit = semaphore.clone();
             join_set.spawn(async move {
@@ -424,6 +498,10 @@ impl AliveDialerSet {
         while let Some(result) = join_set.join_next().await {
             if let Err(error) = result {
                 Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -433,6 +511,7 @@ impl AliveDialerSet {
         timeout: Duration,
         concurrency: usize,
         cancel: &ProbeCancellation,
+        progress: &CycleProgress,
     ) {
         let group_urls = self.group_check_urls();
         if group_urls.is_empty() || cancel.is_cancelled() {
@@ -476,6 +555,9 @@ impl AliveDialerSet {
                 {
                     continue;
                 }
+                progress
+                    .spawned
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let this = Arc::clone(self);
                 let url = url.clone();
                 let permit = Arc::clone(&semaphore);
@@ -490,6 +572,10 @@ impl AliveDialerSet {
         while let Some(result) = join_set.join_next().await {
             if let Err(error) = result {
                 Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -627,6 +713,25 @@ impl AliveDialerSet {
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
+    ) {
+        let progress = CycleProgress::default();
+        let truncated = tokio::time::timeout(
+            cycle_deadline,
+            self.run_health_check_cycle_inner(timeout, concurrency, &progress),
+        )
+        .await
+        .is_err();
+        if truncated {
+            Self::log_cycle_truncated("health check", &progress, cycle_deadline);
+        }
+    }
+
+    async fn run_health_check_cycle_inner(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        progress: &CycleProgress,
     ) {
         let Ok(permit) = self.acquire_health_probe() else {
             return;
@@ -669,6 +774,9 @@ impl AliveDialerSet {
             if !tcp_due && !self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4) {
                 continue;
             }
+            progress
+                .spawned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let this = self.clone();
             let permit = semaphore.clone();
             join_set.spawn(async move {
@@ -688,6 +796,10 @@ impl AliveDialerSet {
         while let Some(result) = join_set.join_next().await {
             if let Err(error) = result {
                 Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if cancel.is_cancelled() {
@@ -721,6 +833,9 @@ impl AliveDialerSet {
                 if !self.should_probe_url(&member.tag, &url) {
                     continue;
                 }
+                progress
+                    .spawned
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let this = self.clone();
                 let url = url.clone();
                 let permit = semaphore.clone();
@@ -736,6 +851,10 @@ impl AliveDialerSet {
         while let Some(result) = join_set.join_next().await {
             if let Err(error) = result {
                 Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -744,8 +863,15 @@ impl AliveDialerSet {
         interval: Duration,
         latency_interval: Duration,
         timeout: Duration,
+        cycle_deadline: Duration,
     ) -> tokio::task::JoinHandle<()> {
-        self.spawn_health_check_loop_concurrent(interval, latency_interval, timeout, 10)
+        self.spawn_health_check_loop_concurrent(
+            interval,
+            latency_interval,
+            timeout,
+            10,
+            cycle_deadline,
+        )
     }
 
     /// Spawn periodic, recovery, and emergency probes through bounded worker
@@ -760,6 +886,7 @@ impl AliveDialerSet {
         latency_interval: Duration,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
     ) -> tokio::task::JoinHandle<()> {
         let mut control = self.health_control.lock();
         assert!(!control.loop_running, "health loop already running");
@@ -859,13 +986,13 @@ impl AliveDialerSet {
                         }
                     }
                     _ = ticker.tick() => {
-                        this.run_health_check_cycle_concurrent(timeout, concurrency).await;
+                        this.run_health_check_cycle_concurrent(timeout, concurrency, cycle_deadline).await;
                     }
                     _ = recovery_ticker.tick() => {
-                        this.run_recovery_check_cycle_concurrent(timeout, concurrency).await;
+                        this.run_recovery_check_cycle_concurrent(timeout, concurrency, cycle_deadline).await;
                     }
                     _ = latency_ticker.tick() => {
-                        this.run_full_latency_sweep_concurrent(timeout, concurrency).await;
+                        this.run_full_latency_sweep_concurrent(timeout, concurrency, cycle_deadline).await;
                     }
                 }
             }

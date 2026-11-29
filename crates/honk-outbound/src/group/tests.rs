@@ -2773,7 +2773,11 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
 
     // Unpinned idle groups run zero custom-URL probes.
     alive
-        .run_health_check_cycle_concurrent(Duration::from_secs(1), 2)
+        .run_health_check_cycle_concurrent(
+            Duration::from_secs(1),
+            2,
+            crate::alive::HEALTH_CYCLE_DEADLINE,
+        )
         .await;
     assert!(calls.lock().is_empty());
 
@@ -2784,6 +2788,7 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
         Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
+        crate::alive::HEALTH_CYCLE_DEADLINE,
     );
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
@@ -2871,7 +2876,11 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     assert!(!alive.is_alive_for_url("a", url));
     assert!(!alive.is_alive_for_url("b", url));
     alive
-        .run_recovery_check_cycle_concurrent(Duration::from_secs(1), 2)
+        .run_recovery_check_cycle_concurrent(
+            Duration::from_secs(1),
+            2,
+            crate::alive::HEALTH_CYCLE_DEADLINE,
+        )
         .await;
     assert_eq!(calls.lock().as_slice(), &[(a, url.to_owned())]);
     assert!(alive.is_alive_for_url("a", url));
@@ -2889,7 +2898,11 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
         .run_callbacks();
     assert!(alive.acquire_health_probe().is_ok());
     alive
-        .run_health_check_cycle_concurrent(Duration::from_secs(1), 2)
+        .run_health_check_cycle_concurrent(
+            Duration::from_secs(1),
+            2,
+            crate::alive::HEALTH_CYCLE_DEADLINE,
+        )
         .await;
     assert!(calls.lock().is_empty());
 

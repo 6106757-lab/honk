@@ -83,6 +83,7 @@ async fn c28_health_reload_retains_old_period_after_rejection() {
         Duration::from_secs(30),
         Duration::from_secs(300),
         Duration::from_secs(1),
+        honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
     );
     // Drain the startup sweep's observations (both leaves at t=0) so the
     // period below is measured between regular-cycle ticks.
@@ -174,7 +175,10 @@ async fn reject_http_change(change: fn(&mut Config)) {
     );
     let _ = cp.alive_set().mark_group_active_slot("score");
     cp.alive_set()
-        .run_health_check_cycle(Duration::from_secs(1))
+        .run_health_check_cycle(
+            Duration::from_secs(1),
+            honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
+        )
         .await;
     assert_eq!(cp.config_handle().read().await.as_ref(), old.as_ref());
     let requests = requests.lock();

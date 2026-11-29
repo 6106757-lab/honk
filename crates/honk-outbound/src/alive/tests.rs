@@ -224,7 +224,8 @@ async fn health_cycle_with_unresolvable_check_url_records_nothing_and_leaves_sta
         "cold cache expected before the frozen cycle"
     );
 
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
 
     assert_eq!(
         set.health_observations(id(1)),
@@ -256,7 +257,7 @@ async fn health_cycle_survives_panicking_probe_task() {
     )
     .await;
 
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
     assert!(
         !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
@@ -268,7 +269,7 @@ async fn health_cycle_survives_panicking_probe_task() {
         "a panicking probe task must not stop the health loop"
     );
     // A second cycle proves the loop is still alive, not just unflagged.
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
     assert!(
         set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
@@ -481,7 +482,7 @@ async fn test_recovery_cycle_probes_due_dead_nodes() {
         state.cooldown_until = Instant::now();
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
 
     assert!(set.is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4));
@@ -511,7 +512,7 @@ async fn recovery_cycle_skips_ungrouped_nodes() {
         state.cooldown_until = Instant::now();
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
 
     // Probe history cannot tell here: marking a node dead writes a history
@@ -535,7 +536,7 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
     set.report_unavailable_forced(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     assert!(!set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
 
     assert!(set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
@@ -568,7 +569,7 @@ async fn test_periodic_cycle_tcp_cooldown_keeps_due_udp_probe() {
             }
         }
 
-        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
             .await;
 
         for (domain, cooling, latency) in [
@@ -626,6 +627,7 @@ async fn test_emergency_probe_keeps_udp_cooldown() {
         Duration::from_secs(3600),
         Duration::from_secs(1),
         1,
+        HEALTH_CYCLE_DEADLINE,
     );
 
     set.trigger_probe(node_id);
@@ -738,7 +740,8 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     )]);
 
     // n1's group was never active → suspended → cycle never probes it.
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
     assert!(
         set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
@@ -751,7 +754,8 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
     );
 
     let _ = set.mark_group_active_slot("g");
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
     assert!(
         !set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
             .is_empty(),
@@ -767,7 +771,7 @@ async fn health_cycle_skips_ungrouped_nodes() {
     set.register_node(id(2), "n2".into(), "127.0.0.1:1".into());
     set.sync_grouped_nodes(&[id(1)]);
 
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
     assert!(
         !set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
@@ -782,7 +786,7 @@ async fn health_cycle_skips_ungrouped_nodes() {
 
     // Joining a group makes the same node probed: it was never unprobable.
     set.sync_grouped_nodes(&[id(1), id(2)]);
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 1, HEALTH_CYCLE_DEADLINE)
         .await;
     assert!(
         !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
@@ -1627,7 +1631,10 @@ async fn scheduled_udp_probe_does_not_become_an_unregistered_probe() {
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(11))));
     let cycle = tokio::spawn({
         let set = Arc::clone(&set);
-        async move { set.run_health_check_cycle(Duration::from_secs(1)).await }
+        async move {
+            set.run_health_check_cycle(Duration::from_secs(1), HEALTH_CYCLE_DEADLINE)
+                .await
+        }
     });
     started.notified().await;
     set.remove_node(node);
@@ -1937,7 +1944,8 @@ async fn test_health_cycle_runs_udp_probe_after_tcp() {
     set.sync_grouped_nodes(&[id(1)]);
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
 
-    set.run_health_check_cycle(Duration::from_millis(200)).await;
+    set.run_health_check_cycle(Duration::from_millis(200), HEALTH_CYCLE_DEADLINE)
+        .await;
 
     // The cycle ran both probes: TCP failed (connection refused) and
     // the UDP probe succeeded through the mock.
@@ -2762,7 +2770,7 @@ async fn fronted_group_custom_url_probe_writes_no_group_observation() {
         if fronted {
             set.sync_fronted_groups(&["group".to_string()]);
         }
-        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+        set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
             .await;
         assert!(
             set.is_alive_for_url("sub", url),
@@ -2997,6 +3005,7 @@ async fn health_shutdown_drains_nested_probe_and_stops_loop() {
             Duration::from_secs(3600),
             Duration::from_secs(30),
             1,
+            HEALTH_CYCLE_DEADLINE,
         );
         let (mut peer, _) = listener.accept().await.unwrap();
         set.register_node(id(2), "queued".into(), addr.to_string());
@@ -3520,7 +3529,7 @@ async fn test_idle_recovery_targets_only_unreachable_automatic_groups() {
         }
     }
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
 
     let probed_tcp: Vec<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -3554,7 +3563,7 @@ async fn full_latency_sweep_probes_suspended_nodes() {
     )]);
     assert!(set.is_probe_suspended(node));
 
-    set.run_full_latency_sweep_concurrent(Duration::from_secs(1), 4)
+    set.run_full_latency_sweep_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     assert_eq!(
         calls.lock().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -3601,6 +3610,7 @@ async fn startup_latency_sweep_probes_suspended_node_before_first_interval() {
         Duration::from_secs(3600),
         Duration::from_secs(1),
         1,
+        HEALTH_CYCLE_DEADLINE,
     );
     let mut recorded = false;
     for _ in 0..50 {
@@ -3650,7 +3660,7 @@ async fn full_health_cycle_skips_suspended_nodes() {
     )]);
     assert!(set.is_probe_suspended(node));
 
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     assert!(
         calls.lock().is_empty(),
@@ -3747,7 +3757,7 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
     )]));
 
     // Periodic cycle probes only the pinned member in its own custom-URL group.
-    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_health_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     assert_eq!(
         calls.lock().as_slice(),
@@ -3771,7 +3781,7 @@ async fn test_custom_check_url_idle_recovery_and_pinned_exemption() {
 
     // Recovery revives the all-dead (idle_timeout=0) group and the dead pinned
     // member, while skipping the partial-dead idle group and unrelated group.
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     let mut probed: Vec<_> = calls.lock().clone();
     probed.sort();
@@ -3973,6 +3983,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
         Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
+        HEALTH_CYCLE_DEADLINE,
     );
     // Let the loop start so the startup sweep runs; its calls are drained
     // below. The regular ticker's first tick (stagger jitter 0..5s after
@@ -4194,7 +4205,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     kill_ready(dead_direct, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(dead_direct, ProbeDomain::DataUdp, IpVersion::V4);
 
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
 
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
@@ -4214,7 +4225,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
     udp_calls.lock().clear();
     kill_ready(sub_leaf, ProbeDomain::Tcp, IpVersion::V4);
     kill_ready(sub_leaf, ProbeDomain::DataUdp, IpVersion::V4);
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4)
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 4, HEALTH_CYCLE_DEADLINE)
         .await;
     let probed_tcp: HashSet<Uuid> = tcp_calls.lock().iter().map(|(id, _)| *id).collect();
     let probed_udp: HashSet<Uuid> = udp_calls.lock().iter().copied().collect();
@@ -4284,6 +4295,7 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
         Duration::from_secs(3600),
         Duration::from_secs(1),
         2,
+        HEALTH_CYCLE_DEADLINE,
     );
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;

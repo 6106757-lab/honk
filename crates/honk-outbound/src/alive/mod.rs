@@ -97,6 +97,12 @@ const RECOVERY_SUCCESSES_NEEDED: u32 = 2;
 /// from being immediately marked dead before the first probe completes.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(60);
 
+/// Total deadline for one health-check, recovery, or latency-sweep cycle.
+/// A normal cycle finishes in 10-30s at gateway scale; only a cycle full
+/// of black-holed targets approaches this, and truncating it beats starving
+/// the other ticks for twenty minutes.
+pub const HEALTH_CYCLE_DEADLINE: Duration = Duration::from_secs(300);
+
 /// Cooldown between emergency probes to protect the health check pool.
 /// Matches Go's 2-second cooldown for NotifyCheckTcp/NotifyCheckDnsUdp.
 const EMERGENCY_PROBE_COOLDOWN: Duration = Duration::from_secs(2);

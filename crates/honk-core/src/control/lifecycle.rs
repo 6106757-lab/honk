@@ -322,8 +322,12 @@ impl ControlPlane {
         );
         let period = Duration::from_secs(interval_secs);
         let latency_period = Duration::from_secs(latency_interval_secs);
-        self.health_task =
-            Some(alive_set.spawn_health_check_loop(period, latency_period, check_timeout));
+        self.health_task = Some(alive_set.spawn_health_check_loop(
+            period,
+            latency_period,
+            check_timeout,
+            honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
+        ));
     }
 
     async fn prepare_epoch(&mut self, listeners: BoundListeners) -> anyhow::Result<RuntimeEpoch> {

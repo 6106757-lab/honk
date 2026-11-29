@@ -678,7 +678,11 @@ async fn latency_sweep_probes_ungrouped_nodes() {
         .await;
 
     alive
-        .run_full_latency_sweep_concurrent(Duration::from_secs(1), 4)
+        .run_full_latency_sweep_concurrent(
+            Duration::from_secs(1),
+            4,
+            honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
+        )
         .await;
 
     let mut probed: Vec<uuid::Uuid> = calls.lock().unwrap().clone();
