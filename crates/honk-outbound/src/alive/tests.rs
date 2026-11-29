@@ -104,6 +104,11 @@ async fn resolver_hook_rejection_skips_system_fallback_and_health_penalty() {
     );
     *set.check_url_ips.write() = vec!["192.0.2.1:80".parse().unwrap()];
     set.refresh_check_ips().await;
+    // "Skips system fallback" above names the `resolve_host` layer (a
+    // refused hook never falls back to bootstrap/system resolution); the
+    // cache layer's rule is separate: literals are written, and with no
+    // literals the last-known addresses are kept (see
+    // `check_url_dns_failure_keeps_last_good_addresses`).
     assert_eq!(
         set.check_url_ips.read().as_slice(),
         &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
@@ -117,6 +122,121 @@ async fn resolver_hook_rejection_skips_system_fallback_and_health_penalty() {
             .expect("ordinary empty hook system fallback")
             .into_iter()
             .any(|address| address.ip().is_loopback())
+    );
+}
+
+#[tokio::test]
+async fn check_url_dns_failure_keeps_last_good_addresses() {
+    let set = AliveDialerSet::new();
+    let good: ResolveHook =
+        Arc::new(|_, _| Box::pin(async { Ok(vec!["1.2.3.4:443".parse::<SocketAddr>().unwrap()]) }));
+    set.set_resolver(good);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+        }),
+        "http://localhost/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    set.refresh_check_ips().await;
+    assert_eq!(
+        set.check_url_ips.read().as_slice(),
+        &["1.2.3.4:443".parse::<SocketAddr>().unwrap()]
+    );
+
+    // A locally refused refresh must not drop the last-known addresses
+    // when the URL carries no literal fallbacks.
+    let rejection: ResolveHook = Arc::new(|_, _| {
+        Box::pin(async { Err(anyhow::Error::new(crate::proxy::PacketRejection::Policy)) })
+    });
+    set.set_resolver(Arc::clone(&rejection));
+    set.refresh_check_ips().await;
+    assert_eq!(
+        set.check_url_ips.read().as_slice(),
+        &["1.2.3.4:443".parse::<SocketAddr>().unwrap()],
+        "refused refresh must keep last-good addresses"
+    );
+
+    // With literal fallbacks the same refusal still writes the literals:
+    // they are the trusted anchors, not resolved answers.
+    let set = AliveDialerSet::new();
+    set.set_resolver(rejection);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+        }),
+        "http://localhost,127.0.0.1".into(),
+        "HEAD".into(),
+    )
+    .await;
+    *set.check_url_ips.write() = vec!["192.0.2.1:80".parse().unwrap()];
+    set.refresh_check_ips().await;
+    assert_eq!(
+        set.check_url_ips.read().as_slice(),
+        &["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn health_cycle_with_unresolvable_check_url_records_nothing_and_leaves_state() {
+    // Guard test: a frozen cycle must not invent node evidence. It passes
+    // with or without the cache-retention fix; the retention itself is
+    // pinned by `check_url_dns_failure_keeps_last_good_addresses`.
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1)]);
+    set.enable_health_history();
+    set.set_http_probe(
+        Arc::new(ObservationHttpProber),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    assert!(set.probe_node(id(1), Duration::from_millis(200)).await);
+    let observations = set.health_observations(id(1));
+    assert!(
+        !observations.is_empty(),
+        "baseline observation expected before the freeze"
+    );
+    let history_len = set
+        .get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+        .len();
+    assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
+
+    // Switch to an unresolvable host under a refusing resolver so the
+    // address cache drains to empty: this pins the cold-cache freeze path,
+    // not the warm-cache path (where probes keep running on old addresses).
+    let rejection: ResolveHook = Arc::new(|_, _| {
+        Box::pin(async { Err(anyhow::Error::new(crate::proxy::PacketRejection::Policy)) })
+    });
+    set.set_resolver(rejection);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+        }),
+        "http://nonexistent.invalid/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    assert!(
+        set.check_url_ips.read().is_empty(),
+        "cold cache expected before the frozen cycle"
+    );
+
+    set.run_health_check_cycle(Duration::from_millis(200)).await;
+
+    assert_eq!(
+        set.health_observations(id(1)),
+        observations,
+        "a frozen cycle must not add or change observations"
+    );
+    assert!(set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4));
+    assert_eq!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .len(),
+        history_len,
+        "a frozen cycle must not advance probe history"
     );
 }
 
