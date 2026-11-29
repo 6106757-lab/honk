@@ -289,6 +289,158 @@ async fn external_probe_panic_does_not_stop_health_checks() {
     assert_eq!(set.run_external_probe(|_| async { 1 }).await, Ok(1));
 }
 
+#[tokio::test]
+async fn health_cycle_deadline_truncates_hanging_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "fast".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "hang".into(), "127.0.0.1:1".into());
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+            (id(2), SelectiveBehavior::Hang),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    // Concurrency 2, not 1: the node snapshot comes from a HashMap, so
+    // with concurrency 1 the hanging task could take the only slot first
+    // and the fast node would never run before the deadline.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        set.run_health_check_cycle_concurrent(
+            Duration::from_secs(5),
+            2,
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("a truncated cycle must still return");
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the fast node's result must be kept after truncation"
+    );
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "the hanging node must have no record after truncation"
+    );
+    // Truncation must not poison the loop.
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a truncated cycle must not stop later cycles"
+    );
+}
+
+#[tokio::test]
+async fn sweep_deadline_truncates_hanging_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.register_node(id(1), "fast".into(), "127.0.0.1:1".into());
+    set.register_node(id(2), "hang".into(), "127.0.0.1:1".into());
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+            (id(2), SelectiveBehavior::Hang),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        set.run_full_latency_sweep_concurrent(
+            Duration::from_secs(5),
+            2,
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("a truncated sweep must still return");
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the fast node's result must be kept after truncation"
+    );
+    assert!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .is_empty(),
+        "the hanging node must have no record after truncation"
+    );
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a truncated sweep must not stop later cycles"
+    );
+}
+
+#[tokio::test]
+async fn recovery_cycle_deadline_truncates_hanging_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    for (node_id, name) in [(id(1), "fast"), (id(2), "hang")] {
+        set.register_node(node_id, name.into(), "127.0.0.1:1".into());
+        set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
+        let mut states = set.states.write();
+        let state =
+            &mut states.get_mut(&node_id).unwrap()[alive_index(ProbeDomain::Tcp, IpVersion::V4)];
+        state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+        state.cooldown_until = Instant::now();
+    }
+    set.sync_grouped_nodes(&[id(1), id(2)]);
+    set.set_http_probe(
+        Arc::new(SelectiveHttpProber::new([
+            (id(1), SelectiveBehavior::Succeed(Duration::from_millis(7))),
+            (id(2), SelectiveBehavior::Hang),
+        ])),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let history_before = set
+        .get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+        .len();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        set.run_recovery_check_cycle_concurrent(
+            Duration::from_secs(5),
+            2,
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("a truncated recovery cycle must still return");
+    assert!(
+        set.get_probe_history(id(1), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the fast node's result must be kept after truncation"
+    );
+    // `report_unavailable_forced` itself writes one failure record per
+    // node while making them due, so the baseline is non-empty: assert the
+    // hanging node gains nothing, not that it has nothing.
+    assert_eq!(
+        set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .len(),
+        history_before,
+        "the hanging node must gain no record after truncation"
+    );
+    assert!(
+        !set.get_probe_history(id(2), ProbeDomain::Tcp, IpVersion::V4)
+            .iter()
+            .any(|record| record.success),
+        "the hanging node must have no success record"
+    );
+    assert!(
+        set.acquire_health_probe().is_ok(),
+        "a truncated recovery cycle must not stop later cycles"
+    );
+}
+
 #[test]
 fn test_alive_set_basic() {
     let set = AliveDialerSet::new();
