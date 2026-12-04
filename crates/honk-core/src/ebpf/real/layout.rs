@@ -631,6 +631,67 @@ mod tests {
     }
 
     #[test]
+    fn wan_egress_tails_do_not_call_the_route_slot() {
+        use aya_obj::btf::BtfKind;
+        use std::collections::HashSet;
+
+        let mut object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
+        // Link subprogram calls the way the loader does: a call to a helper
+        // in another section is a relocation placeholder until linked, so the
+        // raw call offsets cannot name the callee. Linking merges every
+        // callee into the program and records it in the program's func_info.
+        let text_sections: HashSet<usize> = object
+            .functions
+            .keys()
+            .map(|(section_index, _)| *section_index)
+            .collect();
+        object
+            .relocate_calls(&text_sections)
+            .expect("eBPF object calls must relocate");
+
+        // The routing slot type ids, from BTF.
+        let btf = object.btf.as_ref().expect("eBPF object must carry BTF");
+        let slot_ids: HashSet<u32> = ["honk_route_slot0", "honk_route_slot1"]
+            .into_iter()
+            .map(|name| {
+                btf.id_by_type_name_kind(name, BtfKind::Func)
+                    .unwrap_or_else(|_| panic!("BTF is missing function {name}"))
+            })
+            .collect();
+
+        // Whether a program carries the slot's code, from its func_info.
+        let carries_slot = |program: &str| -> bool {
+            let entry = object
+                .programs
+                .get(program)
+                .unwrap_or_else(|| panic!("eBPF object is missing program {program}"));
+            let func = &object.functions[&entry.function_key()];
+            func.func_info
+                .func_info
+                .iter()
+                .any(|info| slot_ids.contains(&info.type_id))
+        };
+
+        // The entry classifiers are the only freplace-able programs on this
+        // path: Linux 7.2+ refuses an EXT link against a tail-call target
+        // (CVE-2024-47794), so the tails cannot be freplace targets
+        // themselves. The entry must carry the slot and the tails must not:
+        // the tail reuses the decision the entry carried in PKT_SCRATCH_KEY.
+        for entry in ["wan_egress_l2", "wan_egress_l3"] {
+            assert!(
+                carries_slot(entry),
+                "{entry} must call honk_route_slot0/1, otherwise no routing decision is produced"
+            );
+        }
+        for tail in ["wan_egress_tcp_tail", "wan_egress_udp_tail"] {
+            assert!(
+                !carries_slot(tail),
+                "{tail} must not call honk_route_slot0/1: a tail-call target cannot take an EXT link (CVE-2024-47794)"
+            );
+        }
+    }
+
+    #[test]
     fn receive_trace_probe_fallback_is_present() {
         let object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
         // The kprobe/kretprobe spellings of the UDP receive hooks, for kernels

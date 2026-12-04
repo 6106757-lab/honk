@@ -11,3 +11,4 @@ Fixed
 - CI now runs the floor-kernel VM gate on Linux 6.6.163 as well (lane floor_66), alongside the existing 6.12 floor.
 - The documented kernel floor is now Linux 6.6.40+ everywhere (guides, design docs, README, agent rules, feature comment, VM-test ignore strings); the lowest kernel verified so far is 6.6.122.
 - Startup no longer stalls on the HTTP check URL DNS resolution either: resolving the default `https://www.gstatic.com/generate_204` hostname is now bounded to 5s, so a stalled resolver cannot hold the health loop (and the engine's Running phase) forever; on timeout the check URL keeps only its literal fallback IPs.
+- A regression test now pins the WAN egress split's freplace placement: the routing slot is only reachable from the TC entry classifiers, never from the tail-call targets (a tail-call target cannot take an EXT link, CVE-2024-47794); this also documents that the split works on aya 0.16 and needs no rollback to 0.14.
