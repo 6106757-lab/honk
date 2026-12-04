@@ -10,7 +10,7 @@ use aya_obj::generated::{
 use honk_ebpf_common::conn::BpfStatsKey;
 
 #[tokio::test]
-#[ignore = "requires disposable VM, root, cgroup v2, Linux 6.12+, and an eBPF build"]
+#[ignore = "requires disposable VM, root, cgroup v2, Linux 6.6+, and an eBPF build"]
 async fn allocation_failure_allows_create_connect_and_send_without_identity() {
     let pin_root =
         Path::new("/sys/fs/bpf").join(format!("honk-identity-failure-{}", std::process::id()));
@@ -145,7 +145,7 @@ async fn allocation_failure_allows_create_connect_and_send_without_identity() {
 }
 
 #[test]
-#[ignore = "requires disposable VM, root, cgroup v2, Linux 6.12+, and an eBPF build"]
+#[ignore = "requires disposable VM, root, cgroup v2, Linux 6.6+, and an eBPF build"]
 fn unavailable_cgroup_capture_refuses_startup() {
     std::thread::spawn(|| {
         detect_cgroup_path().expect("real cgroup2 mount before isolation");
@@ -232,7 +232,7 @@ impl Drop for LegacySockOps {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable VM, root, cgroup v2, Linux 6.12+, and an eBPF build"]
+#[ignore = "requires disposable VM, root, cgroup v2, Linux 6.6+, and an eBPF build"]
 async fn occupied_sock_ops_slot_refuses_startup_without_leaving_links() {
     let cgroup = std::fs::File::open(detect_cgroup_path().expect("cgroup2 mount")).unwrap();
     let foreign = LegacySockOps::attach(cgroup).expect("install legacy root sock_ops program");

@@ -69,7 +69,7 @@ enum Kind {
 macro_rules! kernel_case {
     ($name:ident, [$($family:literal),+], $case:path) => {
         #[test]
-        #[ignore = "requires Linux 6.12+, root and the disposable kernel VM gate"]
+        #[ignore = "requires Linux 6.6+, root and the disposable kernel VM gate"]
         fn $name() -> anyhow::Result<()> {
             run_isolated(
                 concat!("control::tests::tcp_binding::", stringify!($name)),

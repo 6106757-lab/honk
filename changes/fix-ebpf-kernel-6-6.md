@@ -9,3 +9,4 @@ Fixed
 - Removed a leftover debug write that dumped the full verifier log to /tmp/honk_vlog.txt on TC program load failure (the 6.6 reference deleted it in its final state; the load error itself still propagates).
 - Routing EXT attach failures now name the link target, and the routing test fixture asserts the two preloaded WAN egress tail programs.
 - CI now runs the floor-kernel VM gate on Linux 6.6.163 as well (lane floor_66), alongside the existing 6.12 floor.
+- The documented kernel floor is now Linux 6.6.40+ everywhere (guides, design docs, README, agent rules, feature comment, VM-test ignore strings); the lowest kernel verified so far is 6.6.122.

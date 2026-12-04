@@ -481,7 +481,7 @@ fn dns_ordering_rules() -> Vec<honk_config::routing::RoutingRule> {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
     isolated(|| {
         let destinations = [
@@ -580,7 +580,7 @@ fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn dns_block_redirects_nonmust_and_drops_must() {
     isolated(|| {
         for must in [false, true] {
@@ -720,7 +720,7 @@ fn dns_block_redirects_nonmust_and_drops_must() {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn dns_policy_order_mode_flags_carriers_and_handoff_generation_are_exact() {
     isolated(|| {
         let rules = dns_ordering_rules();
