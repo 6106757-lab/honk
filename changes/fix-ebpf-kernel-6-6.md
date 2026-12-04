@@ -5,3 +5,4 @@ Fixed
 - Split the WAN egress classifier into tail-called TCP/UDP handlers so it fits the pre-6.12 verifier instruction budget; the routing decision is evaluated at the TC entry and carried to the tail through scratch.
 - The UDP receive trace now falls back to kprobe/kretprobe hooks when the kernel has no function tracer (common on router images), instead of staying unavailable.
 - The WAN egress entry now evaluates routing for a UDP hit whose decision was never published (e.g. created by a reverse observation), instead of letting the tail apply a stale decision left in scratch by an earlier packet on the same CPU.
+- Startup no longer stalls on UDP check DNS resolution: the health loop starts immediately and the check target resolves lazily on the first health cycle, so an unreachable DNS upstream cannot leave the engine stuck in Starting.
