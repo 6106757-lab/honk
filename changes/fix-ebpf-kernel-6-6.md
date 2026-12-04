@@ -6,3 +6,4 @@ Fixed
 - The UDP receive trace now falls back to kprobe/kretprobe hooks when the kernel has no function tracer (common on router images), instead of staying unavailable.
 - The WAN egress entry now evaluates routing for a UDP hit whose decision was never published (e.g. created by a reverse observation), instead of letting the tail apply a stale decision left in scratch by an earlier packet on the same CPU.
 - Startup no longer stalls on UDP check DNS resolution: the health loop starts immediately and the check target resolves lazily on the first health cycle, so an unreachable DNS upstream cannot leave the engine stuck in Starting.
+- Removed a leftover debug write that dumped the full verifier log to /tmp/honk_vlog.txt on TC program load failure (the 6.6 reference deleted it in its final state; the load error itself still propagates).
