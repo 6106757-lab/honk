@@ -194,8 +194,8 @@ boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b
 # let a controller pace by rate, and provide BBRv3 (Glassyiris/quinn#12).
 # Pace Initial datagrams apart so a cellular/NAT path does not drop the tail
 # of a two-packet ClientHello micro-burst (6106757-lab/quinn fix/initial-pacing).
-quinn = { git = "https://github.com/6106757-lab/quinn", rev = "111d71846ecf89c75f0f8f9219de4b57f9eebac6" }
-quinn-proto = { git = "https://github.com/6106757-lab/quinn", rev = "111d71846ecf89c75f0f8f9219de4b57f9eebac6" }
+quinn = { git = "https://github.com/6106757-lab/quinn", rev = "1c64226b4b1244aa3d0b30a799eb39a50e893de6" }
+quinn-proto = { git = "https://github.com/6106757-lab/quinn", rev = "1c64226b4b1244aa3d0b30a799eb39a50e893de6" }
 # h3 0.0.8 vendor: its `Protocol` enum only knows `webtransport` and
 # `connect-udp`, but WARP's HTTP/3 MASQUE endpoint answers 400 unless the
 # extended CONNECT uses the private `:protocol = cf-connect-ip`. The crate's
