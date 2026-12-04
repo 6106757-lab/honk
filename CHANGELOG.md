@@ -6,6 +6,17 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.2-rc.5] - 2026-12-04
+
+### Changed
+
+- Rebase the fork quinn onto Glassyiris/quinn `honk-0.11` rev d98acc02 (2026-11-22, the rev official honk uses), one month newer than the previous base 11f1de84. The three new upstream commits only add tracked-write / scatter-write stream APIs; pacing.rs is unchanged, so the pacer fix applies cleanly.
+- Keep the pacer burst cap from fix/quic-initial-pacing on the new base: `optimal_capacity()` caps the burst at 10ms worth of the congestion window (never below one MTU), so a slow cellular path is not hit with a 10-datagram burst.
+
+### Fixed
+
+- Detour-fronted QUIC no longer drops datagrams larger than the 1452-byte send cap: a real edge sent a 1462-byte datagram that the adapter discarded, stalling the handshake until retransmit.
+
 ## [0.2.2-rc.4] - 2026-11-30
 
 ### Fixed
@@ -314,7 +325,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.4...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...HEAD
+[0.2.2-rc.5]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.4...v0.2.2-rc.5
 [0.2.2-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.3...v0.2.2-rc.4
 [0.2.2-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.2...v0.2.2-rc.3
 [0.2.2-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.1...v0.2.2-rc.2
