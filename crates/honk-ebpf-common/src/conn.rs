@@ -230,6 +230,12 @@ pub enum TcpState {
     TcpStateClosing = 1,
 }
 
+// `publish_fresh_tcp` writes bytes 0..8 of the fresh state as one zero word,
+// which is only correct while Active is 0.
+const _TCP_STATE_VALUES: () = assert!(
+    TcpState::TcpStateActive as u8 == 0 && TcpState::TcpStateClosing as u8 == 1
+);
+
 /// Protocol-specific state stored in [`ConnState::state`] for UDP entries.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
