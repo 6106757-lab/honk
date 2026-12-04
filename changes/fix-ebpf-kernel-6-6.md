@@ -8,3 +8,4 @@ Fixed
 - Startup no longer stalls on UDP check DNS resolution: the health loop starts immediately and the check target resolves lazily on the first health cycle, so an unreachable DNS upstream cannot leave the engine stuck in Starting.
 - Removed a leftover debug write that dumped the full verifier log to /tmp/honk_vlog.txt on TC program load failure (the 6.6 reference deleted it in its final state; the load error itself still propagates).
 - Routing EXT attach failures now name the link target, and the routing test fixture asserts the two preloaded WAN egress tail programs.
+- CI now runs the floor-kernel VM gate on Linux 6.6.163 as well (lane floor_66), alongside the existing 6.12 floor.
