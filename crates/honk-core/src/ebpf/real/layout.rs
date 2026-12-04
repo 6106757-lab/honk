@@ -629,4 +629,38 @@ mod tests {
             "WAN_EGRESS_TAIL must hold the TCP and UDP slots"
         );
     }
+
+    #[test]
+    fn receive_trace_probe_fallback_is_present() {
+        let object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
+        // The kprobe/kretprobe spellings of the UDP receive hooks, for kernels
+        // without the function tracer; without them the trace has no fallback
+        // and stays unavailable on those kernels.
+        for name in [
+            "honk_udp_receive_enter_probe",
+            "honk_udp6_receive_enter_probe",
+            "honk_udp_receive_exit_probe",
+            "honk_udp6_receive_exit_probe",
+            "honk_udp_receive_candidate_probe",
+        ] {
+            assert!(
+                object.programs.contains_key(name),
+                "eBPF object is missing receive trace probe program {name}"
+            );
+        }
+        let staged = &object.maps["RECEIVE_PROBE_SK"];
+        // BPF_MAP_TYPE_HASH, keyed by pid_tgid, holding the staged sock.
+        assert_eq!(staged.map_type(), 1, "RECEIVE_PROBE_SK must be a hash map");
+        assert_eq!(staged.key_size(), 8, "RECEIVE_PROBE_SK key must be a u64");
+        assert_eq!(
+            staged.value_size(),
+            8,
+            "RECEIVE_PROBE_SK value must be a u64"
+        );
+        assert_eq!(
+            staged.max_entries(),
+            256,
+            "RECEIVE_PROBE_SK must stage one sock per task"
+        );
+    }
 }
