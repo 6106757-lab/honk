@@ -19,7 +19,7 @@ use honk_ebpf_common::{
     CLASSIFIED_MARK, IpVersionType, L4ProtoType, ROUTING_META_FLAG_OFFLOAD,
     ROUTING_META_FLAG_WAN_USERSPACE, SKB_MARK_RESERVED_MASK, TASK_COMM_LEN, TPROXY_MARK,
     UdpDnsRoute,
-    conn::{BpfStatsKey, UdpDecisionState},
+    conn::{BpfStatsKey, UdpDecisionState, udp_wan_entry_needs_routing},
     redirect_need::{RoutingHandoffEntry, Tuples, TuplesKey},
 };
 use network_types::eth::EthHdr;
@@ -855,12 +855,15 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
             return Err(TC_ACT_SHOT);
         }
     } else if pkt.l4proto == IPPROTO_UDP
-        && (is_short_lived_udp_traffic(&pkt.tuples.five)
-            || crate::contrack::udp::lookup_udp_seen(&pkt.tuples.five).is_none())
+        && udp_wan_entry_needs_routing(
+            is_short_lived_udp_traffic(&pkt.tuples.five),
+            lookup_udp_seen(&pkt.tuples.five).as_deref(),
+        )
     {
-        // Route whenever the tail's miss branch would: a miss, or a short-lived
-        // HIT (the tail's fast path only short-circuits `!short_lived && HIT`,
-        // so a short-lived HIT still needs a fresh decision here).
+        // Route whenever the tail's miss branch would: a miss, a short-lived
+        // HIT, or an unpublished HIT (the tail's fast path only short-circuits
+        // `!short_lived && HIT && published`, so the other HITs still need a
+        // fresh decision here).
         if !route_wan_egress_at_entry(ctx, link_h_len, pkt, L4ProtoType::Udp as u8) {
             return Err(TC_ACT_SHOT);
         }
