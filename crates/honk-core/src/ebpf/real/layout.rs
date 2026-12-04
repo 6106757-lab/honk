@@ -603,4 +603,30 @@ mod tests {
         data[handoff_offset..handoff_offset + 4].copy_from_slice(&328u32.to_le_bytes());
         assert!(validate(&data).is_err());
     }
+
+    #[test]
+    fn wan_egress_tail_call_split_is_present() {
+        let object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
+        // The WAN egress entry classifier jumps to these programs instead of
+        // inlining both L4 handlers; without the split the classifier exceeds
+        // the pre-6.12 verifier instruction budget.
+        for name in ["wan_egress_tcp_tail", "wan_egress_udp_tail"] {
+            assert!(
+                object.programs.contains_key(name),
+                "eBPF object is missing WAN egress tail program {name}"
+            );
+        }
+        let tail = &object.maps["WAN_EGRESS_TAIL"];
+        // BPF_MAP_TYPE_PROG_ARRAY.
+        assert_eq!(
+            tail.map_type(),
+            3,
+            "WAN_EGRESS_TAIL must be a program array"
+        );
+        assert_eq!(
+            tail.max_entries(),
+            2,
+            "WAN_EGRESS_TAIL must hold the TCP and UDP slots"
+        );
+    }
 }
