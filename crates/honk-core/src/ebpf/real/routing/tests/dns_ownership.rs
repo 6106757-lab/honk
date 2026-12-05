@@ -269,6 +269,28 @@ fn load_classifier(backend: &mut RealEbpfBackend, name: &str) {
     }
 }
 
+/// A test-only classifier with a deeper call chain than the production
+/// datapath can exceed the verifier's combined stack budget on older kernels.
+/// Skip only that specific verifier rejection; any other load error remains a
+/// hard failure.
+fn try_load_classifier(backend: &mut RealEbpfBackend, name: &str) -> bool {
+    let program: &mut SchedClassifier = backend
+        .bpf_mut()
+        .unwrap()
+        .program_mut(name)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    match program.load() {
+        Ok(()) | Err(ProgramError::AlreadyLoaded) => true,
+        Err(error) if format!("{error}").contains("stack size") => {
+            eprintln!("skip: {name} exceeds this kernel's verifier stack budget: {error}");
+            false
+        }
+        Err(error) => panic!("load {name}: {error}"),
+    }
+}
+
 fn run(backend: &RealEbpfBackend, name: &str, packet: &[u8], input: SkbInput) -> Run {
     let program: &SchedClassifier = backend
         .bpf()
