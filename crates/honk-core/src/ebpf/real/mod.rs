@@ -1040,19 +1040,10 @@ impl EbpfBackend for RealEbpfBackend {
     }
 
     fn get_bpf_stats(&self, k: u32) -> anyhow::Result<Option<u64>> {
-        // BPF_STATS_MAP is per-CPU, so the kernel path needs no atomic RMW on
-        // a shared cacheline. Userspace sums the per-CPU values on read.
-        let map = self
-            .bpf()?
-            .map("BPF_STATS_MAP")
-            .ok_or_else(|| anyhow::anyhow!("map 'BPF_STATS_MAP' not found"))?;
-        let array = AyaPerCpuArray::<_, u64>::try_from(map)
-            .map_err(|error| anyhow::anyhow!("map 'BPF_STATS_MAP': {error}"))?;
-        match array.get(&k, 0) {
-            Ok(values) => Ok(Some(values.iter().sum())),
-            Err(MapError::KeyNotFound) => Ok(None),
-            Err(error) => Err(anyhow::anyhow!("map 'BPF_STATS_MAP' get[{k}]: {error}")),
-        }
+        // The full 6.6 eBPF tree declares BPF_STATS_MAP as a plain ARRAY.
+        // Reading it as a PerCpuArray fails with "invalid map type 2" at
+        // runtime (janitor telemetry) and in the real-kernel tests.
+        self.array_get("BPF_STATS_MAP", k)
     }
 
     fn detach_hooks(&mut self) -> anyhow::Result<()> {
