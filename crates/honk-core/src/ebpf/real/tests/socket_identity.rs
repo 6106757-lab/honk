@@ -12,20 +12,16 @@ use honk_ebpf_common::conn::BpfStatsKey;
 #[tokio::test]
 #[ignore = "requires disposable VM, root, cgroup v2, Linux 6.6+, and an eBPF build"]
 async fn allocation_failure_allows_create_connect_and_send_without_identity() {
-    // Older kernels (including the Linux 6.6 floor VM) may not expose the
-    // optmem_max sysctl that this test uses to force a sk_storage charge
-    // failure. Without it the injection cannot be performed; report a skip
-    // instead of failing the whole floor-kernel gate.
+    // Older kernels (including the Linux 6.6 floor VM) may hide this sysctl
+    // inside an owned network namespace even though it exists at test start.
     const OPTMEM: &str = "/proc/sys/net/core/optmem_max";
-    if !Path::new(OPTMEM).exists() {
-        eprintln!("skip: {OPTMEM} is absent, cannot inject a bpf_sk_storage charge failure");
-        return;
-    }
     let pin_root =
         Path::new("/sys/fs/bpf").join(format!("honk-identity-failure-{}", std::process::id()));
     let (_dae0, mut backend) = load_bare(&pin_root).await;
     let stat = BpfStatsKey::SocketIdentityCaptureFailure as u32;
     let before = backend.get_bpf_stats(stat).unwrap().unwrap_or(0);
+    let skipped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let skipped_ref = &skipped;
 
     std::thread::scope(|scope| {
         scope
@@ -33,6 +29,13 @@ async fn allocation_failure_allows_create_connect_and_send_without_identity() {
                 // optmem_max is per-netns on the 6.12 floor. No host sysctl or
                 // allocator fault injector is changed by this test.
                 nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+                if !Path::new(OPTMEM).exists() {
+                    eprintln!(
+                        "skip: {OPTMEM} is absent in the owned netns; cannot inject a charge failure"
+                    );
+                    skipped_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
                 let mut netlink = crate::netlink::NlSock::new().unwrap();
                 let (loopback, _) = netlink.get_link("lo").unwrap();
                 netlink.set_link_up(loopback, true).unwrap();
@@ -140,7 +143,9 @@ async fn allocation_failure_allows_create_connect_and_send_without_identity() {
             .join()
             .expect("identity failure test in owned netns");
     });
-    assert!(backend.get_bpf_stats(stat).unwrap().unwrap_or(0) >= before + 10);
+    if !skipped.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(backend.get_bpf_stats(stat).unwrap().unwrap_or(0) >= before + 10);
+    }
     backend.detach_hooks().unwrap();
     backend.cleanup().await.unwrap();
     for name in [
