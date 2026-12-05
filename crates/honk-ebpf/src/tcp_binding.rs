@@ -1,3 +1,4 @@
+use crate::ctx::raw_skb;
 //! Accepted-child ownership proof and the native SYN-owner lookup.
 //!
 //! `honk_tcp_passive` binds an accepted child to the SYN published for its tuple once the
@@ -177,7 +178,7 @@ pub fn native_syn_owner(ctx: &TcContext, tuples: &TuplesKey, isn: u32) -> u64 {
         }
         mem::size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2>() as u32
     };
-    let sk = unsafe { bpf_skc_lookup_tcp(ctx.skb.skb.cast(), tuple, size, nsid as u64, 0) };
+    let sk = unsafe { bpf_skc_lookup_tcp(raw_skb(ctx).cast(), tuple, size, nsid as u64, 0) };
     if sk.is_null() {
         return SYN_OWNER_ABSENT;
     }

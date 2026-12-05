@@ -1,3 +1,4 @@
+use crate::ctx::tc_context;
 //! Deterministic sequential interleaving of lookup -> production publication -> locked snapshot.
 //! This is not a claim about live parallel-reader coverage.
 
@@ -58,7 +59,7 @@ fn publish_syn(
     direction: u32,
     scratch: &mut UdpDecisionScratch,
 ) -> Option<NonZeroU64> {
-    let tc = TcContext::new(ctx);
+    let tc = tc_context(ctx);
     let prefix = tc.load::<[u8; 2]>(ETH_HLEN as usize).ok()?;
     let (tcp_offset, dscp) = if prefix[0] >> 4 == 4 && key.src_ip.is_v4_mapped() {
         let ihl = usize::from(prefix[0] & 15) * 4;
