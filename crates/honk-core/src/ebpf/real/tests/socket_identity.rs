@@ -12,6 +12,15 @@ use honk_ebpf_common::conn::BpfStatsKey;
 #[tokio::test]
 #[ignore = "requires disposable VM, root, cgroup v2, Linux 6.6+, and an eBPF build"]
 async fn allocation_failure_allows_create_connect_and_send_without_identity() {
+    // Older kernels (including the Linux 6.6 floor VM) may not expose the
+    // optmem_max sysctl that this test uses to force a sk_storage charge
+    // failure. Without it the injection cannot be performed; report a skip
+    // instead of failing the whole floor-kernel gate.
+    const OPTMEM: &str = "/proc/sys/net/core/optmem_max";
+    if !Path::new(OPTMEM).exists() {
+        eprintln!("skip: {OPTMEM} is absent, cannot inject a bpf_sk_storage charge failure");
+        return;
+    }
     let pin_root =
         Path::new("/sys/fs/bpf").join(format!("honk-identity-failure-{}", std::process::id()));
     let (_dae0, mut backend) = load_bare(&pin_root).await;
@@ -72,7 +81,6 @@ async fn allocation_failure_allows_create_connect_and_send_without_identity() {
                     cases.push((domain, listener, receiver, tcp, udp_connect, udp_send));
                 }
 
-                const OPTMEM: &str = "/proc/sys/net/core/optmem_max";
                 struct RestoreOptmem(String);
                 impl Drop for RestoreOptmem {
                     fn drop(&mut self) {
