@@ -661,7 +661,11 @@ fn print_ordinary_stats(pin_root: &Path) -> anyhow::Result<()> {
     let info = map_info(fd.as_raw_fd(), "BPF_STATS_MAP")?;
     // The full 6.6 eBPF tree declares BPF_STATS_MAP as a plain ARRAY; reading
     // per-CPU values here would fail for the running engine on Linux 6.6.
-    print_ordinary_stats_with(info, |key| read_value(fd.as_raw_fd(), key), io::stdout().lock())
+    print_ordinary_stats_with(
+        info,
+        |key| read_value(fd.as_raw_fd(), key),
+        io::stdout().lock(),
+    )
 }
 
 // A map from an engine with different key numbering would print counters under wrong labels.
