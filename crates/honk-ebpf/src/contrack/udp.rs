@@ -62,7 +62,8 @@ pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> u64 {
     let now_ns = unsafe { bpf_ktime_get_ns() };
     unsafe {
         (p.cast::<u64>()).write_unaligned(0); // Z lock+padding (0..8)
-        (vp.cast::<u64>()).write_unaligned((UdpDecisionState::Preparing as u64) << 8); // Z dir=0,state=Preparing,flags=0,token=0
+        (vp.cast::<u64>()).write_unaligned((UdpDecisionState::Preparing as u64) << 8, // Z dir=0,state=Preparing,flags=0,token=0
+        );
         (&raw mut (*vp).last_seen_ns).write_unaligned(now_ns); // R
         (&raw mut (*vp).meta).write_unaligned(RoutingMeta { raw: 0 }); // Z @16
         core::ptr::addr_of_mut!((*vp).mac).write(*mac); // R
@@ -163,7 +164,6 @@ pub fn populate_udp_conn_state(
     // whose frame breaks the pre-6.12 512B combined-stack budget). Zero
     // stores are interleaved with runtime stores; `pid|trace_id` (48..56)
     // and `tcp_syn_isn|reserved` (64..72) collapse into single wider stores.
-
     unsafe {
         (&raw mut (*conn).is_wan_ingress_direction).write_unaligned(0); // Z @0
         (&raw mut (*conn).state).write_unaligned(state as u8); // R
@@ -172,7 +172,7 @@ pub fn populate_udp_conn_state(
         (&raw mut (*conn).padding).write_unaligned([0; 2]); // Z @30
         (&raw mut (*conn).incarnation).write_unaligned(incarnation); // R
         ((&raw mut (*conn).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @40
-        (&raw mut (*conn).last_seen_ns).write_unaligned(bpf_ktime_get_ns()); // R
+        (&raw mut (*conn).last_seen_ns).write_unaligned(unsafe { bpf_ktime_get_ns() }); // R
         ((&raw mut (*conn).pname).cast::<u64>()).write_unaligned(0); // Z @32
         (&raw mut (*conn).meta).write_unaligned(meta); // R
         ((&raw mut (*conn).pid).cast::<u64>()).write_unaligned(0); // Z @48 pid+trace_id
@@ -357,12 +357,11 @@ fn __mark_udp_seen(
     // budget). Every byte is written exactly once; zero stores are
     // interleaved with runtime stores and `tcp_syn_isn|reserved` (64..72)
     // collapses into one wider store.
-
     let new_state = unsafe { &mut *output };
-
     unsafe {
-        (&raw mut (*output).is_wan_ingress_direction)
-            .write_unaligned((is_wan_ingress_direction != 0) as u8); // R
+        (
+            &raw mut (*output).is_wan_ingress_direction).write_unaligned((is_wan_ingress_direction != 0) as u8,
+        ); // R
         (&raw mut (*output).state).write_unaligned(UdpDecisionState::None as u8); // Z @1
         (&raw mut (*output).pid).write_unaligned(args.pid); // R
         (&raw mut (*output).tcp_syn_flags).write_unaligned(0); // Z @2
@@ -391,7 +390,6 @@ fn __mark_udp_seen(
         }
         ((&raw mut (*output).tcp_syn_isn).cast::<u64>()).write_unaligned(0); // Z @64 isn+reserved
     }
-
     if has_rt {
         if args.has_mac() {
             new_state.mac.copy_from_slice(&args.mac);

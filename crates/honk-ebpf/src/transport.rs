@@ -1,11 +1,10 @@
-use crate::ctx::raw_skb;
 use crate::maps::PARSE_CTX_MAP;
 use aya_ebpf::{
     bindings::{__be16, __be32, bpf_hdr_start_off::BPF_HDR_START_NET},
     programs::TcContext,
 };
 use aya_ebpf_bindings::helpers::{bpf_skb_load_bytes, bpf_skb_load_bytes_relative};
-use core::{ffi::c_long, mem};
+use core::{ffi::c_long, mem, ptr};
 use honk_ebpf_common::{Tuples, conn::ParseTransportCtx, dae_ip::In6Addr};
 use network_types::{
     eth::EthHdr,
@@ -54,28 +53,24 @@ pub const IPV6_MAX_EXTENSIONS: usize = 8;
 /// The targets are per-cpu map values, so volatile costs no stack frame.
 #[inline(always)]
 unsafe fn zero_parse_chunks(ptr: *mut u8, bytes: usize) {
-    // Inner block: edition 2024 requires unsafe ops inside an `unsafe fn`
-    // to sit in an explicit `unsafe` block.
-    unsafe {
-        let d = ptr as *mut u64;
-        let words = bytes / 8;
-        let mut i = 0;
-        while i < words {
-            d.add(i).write_volatile(0);
-            i += 1;
-        }
-        let mut off = words * 8;
-        if bytes - off >= 4 {
-            ((d as *mut u8).add(off) as *mut u32).write_volatile(0);
-            off += 4;
-        }
-        if bytes - off >= 2 {
-            ((d as *mut u8).add(off) as *mut u16).write_volatile(0);
-            off += 2;
-        }
-        if bytes > off {
-            (d as *mut u8).add(off).write_volatile(0);
-        }
+    let d = ptr as *mut u64;
+    let words = bytes / 8;
+    let mut i = 0;
+    while i < words {
+        d.add(i).write_volatile(0);
+        i += 1;
+    }
+    let mut off = words * 8;
+    if bytes - off >= 4 {
+        ((d as *mut u8).add(off) as *mut u32).write_volatile(0);
+        off += 4;
+    }
+    if bytes - off >= 2 {
+        ((d as *mut u8).add(off) as *mut u16).write_volatile(0);
+        off += 2;
+    }
+    if bytes > off {
+        (d as *mut u8).add(off).write_volatile(0);
     }
 }
 
@@ -85,31 +80,27 @@ unsafe fn zero_parse_chunks(ptr: *mut u8, bytes: usize) {
 /// Unaligned packet words are permitted by the x86_64 JIT.
 #[inline(always)]
 unsafe fn copy_packet_chunks(dst: *mut u8, src: *const u8, bytes: usize) {
-    // Inner block: edition 2024 requires unsafe ops inside an `unsafe fn`
-    // to sit in an explicit `unsafe` block.
-    unsafe {
-        let d = dst as *mut u64;
-        let s = src as *const u64;
-        let words = bytes / 8;
-        let mut i = 0;
-        while i < words {
-            d.add(i).write_unaligned(s.add(i).read_unaligned());
-            i += 1;
-        }
-        let mut off = words * 8;
-        if bytes - off >= 4 {
-            ((d as *mut u8).add(off) as *mut u32)
-                .write_unaligned(((s as *const u8).add(off) as *const u32).read_unaligned());
-            off += 4;
-        }
-        if bytes - off >= 2 {
-            ((d as *mut u8).add(off) as *mut u16)
-                .write_unaligned(((s as *const u8).add(off) as *const u16).read_unaligned());
-            off += 2;
-        }
-        if bytes > off {
-            (d as *mut u8).add(off).write_unaligned((s as *const u8).add(off).read());
-        }
+    let d = dst as *mut u64;
+    let s = src as *const u64;
+    let words = bytes / 8;
+    let mut i = 0;
+    while i < words {
+        d.add(i).write_unaligned(s.add(i).read_unaligned());
+        i += 1;
+    }
+    let mut off = words * 8;
+    if bytes - off >= 4 {
+        ((d as *mut u8).add(off) as *mut u32)
+            .write_unaligned(((s as *const u8).add(off) as *const u32).read_unaligned());
+        off += 4;
+    }
+    if bytes - off >= 2 {
+        ((d as *mut u8).add(off) as *mut u16)
+            .write_unaligned(((s as *const u8).add(off) as *const u16).read_unaligned());
+        off += 2;
+    }
+    if bytes > off {
+        (d as *mut u8).add(off).write_unaligned((s as *const u8).add(off).read());
     }
 }
 
@@ -210,7 +201,7 @@ pub fn l3_link_h_len(ctx: &TcContext) -> u32 {
 // #[inline(never)]: keeps the probe buffer out of the classifiers' combined stack.
 #[inline(never)]
 fn network_header_at_eth_hlen(ctx: &TcContext, head: u32) -> u32 {
-    let skb = raw_skb(ctx) as *const _;
+    let skb = ctx.skb.skb as *const _;
     let offset = head - ETH_HLEN - 1;
     let mut bytes = [0u8; 2];
     let to = bytes.as_mut_ptr() as *mut _;
@@ -228,7 +219,7 @@ fn network_header_at_eth_hlen(ctx: &TcContext, head: u32) -> u32 {
 /// must classify it instead. VID 0 priority tags are delivered normally.
 #[inline(always)]
 pub fn is_vlan_tagged(ctx: &TcContext, link_h_len: u32) -> bool {
-    link_h_len == ETH_HLEN && unsafe { (*raw_skb(ctx)).vlan_tci } & VLAN_VID_MASK != 0
+    link_h_len == ETH_HLEN && unsafe { (*ctx.skb.skb).vlan_tci } & VLAN_VID_MASK != 0
 }
 
 /// Destinations that must never enter routing/conntrack: L2
@@ -260,7 +251,7 @@ pub fn udp_has_quic_long_header(ctx: &TcContext, link_h_len: u32, pkt: &ParsedPa
         return false;
     }
 
-    let skb = raw_skb(ctx) as *mut _;
+    let skb = ctx.skb.skb as *mut _;
     let mut offset = link_h_len;
     let mut nexthdr = IPPROTO_UDP;
 
@@ -354,7 +345,7 @@ trait ParseTransportExt {
 impl ParseTransportExt for ParseTransportCtx {
     #[inline(always)]
     fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32) -> Result<(), c_long> {
-        let skb_ptr = raw_skb(ctx) as *mut _;
+        let skb_ptr = ctx.skb.skb as *mut _;
         let mut offset = 0u32;
         let mut ret: c_long;
 

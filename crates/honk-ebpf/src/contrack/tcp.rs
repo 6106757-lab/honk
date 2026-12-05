@@ -17,12 +17,12 @@ use aya_ebpf_bindings::{
     helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock},
 };
 use honk_ebpf_common::{
-    RoutingMeta,
     conn::{
         BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, TCP_SYN_ORIGINAL_INTERCEPT,
         TcpState, tcp_conn_state_expired,
     },
     redirect_need::TuplesKey,
+    RoutingMeta,
 };
 use network_types::tcp::TcpHdr;
 
@@ -73,10 +73,7 @@ impl TcpPublisher {
         }
         // Zero is exclusion only, never fresh-publication authority. Cached
         // SYNs neither allocate an incarnation nor gain replacement permission.
-        // Pass a stack value: with `&0`, which Rust promotes to a static, the
-        // netns SYN-follow test never saw the fresh incarnation published.
-        let zero = 0u64;
-        if let Err(error) = TCP_PUBLISHING.insert(key, &zero, BPF_NOEXIST as u64) {
+        if let Err(error) = TCP_PUBLISHING.insert(key, 0, BPF_NOEXIST as u64) {
             // A concurrent same-tuple SYN is ordinary exclusion, not saturation.
             if error != -crate::errno::EEXIST {
                 increment_bpf_stat(BpfStatsKey::TcpPublisherClaimFailure);
@@ -342,7 +339,6 @@ fn publish_fresh_tcp(
         return core::ptr::null_mut();
     }
     let new_state = unsafe { &mut *output };
-
     // Field-by-field initialization of the invocation scratch instead of a
     // bulk `mem::zeroed()`: a contiguous constant-zero store run is merged by
     // LLVM into a call to the embedded memset subprogram, whose frame adds 32
@@ -351,11 +347,9 @@ fn publish_fresh_tcp(
     // byte is written exactly once, and the zero stores are interleaved with
     // runtime stores so no two of them cover adjacent addresses back to back
     // (see event.rs for the same pattern).
-
     let has_routing = args.has_routing();
     let has_mac = has_routing && args.has_mac();
     let has_pname = has_routing && args.has_pname();
-
     unsafe {
         if !has_routing {
             (&raw mut (*output).meta).write_unaligned(RoutingMeta { raw: 0 }); // Z @16
@@ -379,16 +373,17 @@ fn publish_fresh_tcp(
         }
         // dir(0) + state(TcpStateActive = 0) + flags(0) + token(0): bytes 0..8.
         (output.cast::<u64>()).write_unaligned(0); // Z @0
-        (&raw mut (*output).trace_id).write_unaligned(if has_routing {
-            args.trace_id
-        } else if ptr_opt.is_some() {
-            u32::MAX
-        } else {
-            0
-        }); // R
+        (
+            &raw mut (*output).trace_id).write_unaligned(if has_routing {
+                args.trace_id
+            } else if ptr_opt.is_some() {
+                u32::MAX
+            } else {
+                0
+            },
+        ); // R
         (&raw mut (*output).reserved).write_unaligned(0); // Z @68
     }
-
     if has_routing {
         update_tcp_locked(new_state, args, now, false);
     }
@@ -405,7 +400,7 @@ fn publish_fresh_tcp(
     } else if expected_incarnation != 0 {
         return core::ptr::null_mut();
     } else if CONN_STATE_MAP
-        .insert(key, &FlowMapValue::new(*new_state), BPF_NOEXIST as u64)
+        .insert(key, FlowMapValue::new(*new_state), BPF_NOEXIST as u64)
         .is_ok()
     {
         occupancy_add(OCCUPANCY_INSERTS);

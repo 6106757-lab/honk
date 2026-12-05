@@ -4,7 +4,7 @@ use crate::maps::{EVENT_RINGBUF, FLOW_EXPIRY_HINT, FlowExpiryHint};
 use aya_ebpf_bindings::helpers::bpf_ktime_get_ns;
 use honk_ebpf_common::event::DaeEvent;
 
-/// Initialize a ringbuf event slot field-by-field with unaligned stores.
+/// Initialize a ringbuf event slot field-by-field with volatile stores.
 ///
 /// A bulk `write_bytes(0)` (or any contiguous run of constant-zero stores)
 /// is merged by LLVM into a call to the embedded `memset` subprogram, whose
@@ -35,9 +35,7 @@ pub fn send_dae_event(
     let Some(mut reservation) = EVENT_RINGBUF.reserve(0) else {
         return -1;
     };
-
     let p: *mut DaeEvent = reservation.as_mut_ptr();
-
     unsafe {
         // Zero-only stores are interleaved with runtime stores (marked R) so
         // no two zero stores cover adjacent addresses consecutively.
@@ -72,7 +70,6 @@ pub fn send_dae_event(
         }
         (&raw mut (*p).l4proto).write_unaligned(l4proto); // R
     }
-
     reservation.submit(0);
     0
 }
@@ -96,7 +93,6 @@ pub fn send_flow_expired(key: &honk_ebpf_common::redirect_need::TuplesKey, incar
         return;
     };
     let p: *mut DaeEvent = reservation.as_mut_ptr();
-
     unsafe {
         // Zero-only stores (pid, pname, outbound, pad) are interleaved with
         // the runtime stores; FlowExpired != 0 so type_ is a barrier too.
@@ -108,14 +104,14 @@ pub fn send_flow_expired(key: &honk_ebpf_common::redirect_need::TuplesKey, incar
         core::ptr::addr_of_mut!((*p).dip).write(key.dst_ip.u6_addr32); // R
         (&raw mut (*p).pid).write_unaligned(0); // Z @12
         (&raw mut (*p).outbound).write_unaligned(0); // Z @32
-        (&raw mut (*p).type_)
-            .write_unaligned(honk_ebpf_common::event::DaeEventType::FlowExpired as u32); // R (nonzero)
+        (
+            &raw mut (*p).type_).write_unaligned(honk_ebpf_common::event::DaeEventType::FlowExpired as u32,
+        ); // R (nonzero)
         (&raw mut (*p).pad).write_unaligned([0; 2]); // Z @34
         (&raw mut (*p).l4proto).write_unaligned(key.l4proto); // R
         (&raw mut (*p).sport).write_unaligned(key.src_port); // R
         (&raw mut (*p).dport).write_unaligned(key.dst_port); // R
     }
-
     reservation.submit(0);
     if let Some(previous) = FLOW_EXPIRY_HINT.get_ptr_mut(key) {
         let previous = unsafe { &mut *previous };
@@ -124,7 +120,7 @@ pub fn send_flow_expired(key: &honk_ebpf_common::redirect_need::TuplesKey, incar
     } else {
         let _ = FLOW_EXPIRY_HINT.insert(
             key,
-            &FlowExpiryHint {
+            FlowExpiryHint {
                 incarnation,
                 last_hint_ns: now,
             },

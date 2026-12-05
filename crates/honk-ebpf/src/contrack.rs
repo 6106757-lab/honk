@@ -15,6 +15,7 @@ use crate::{
     },
 };
 use aya_ebpf_bindings::helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock};
+use core::mem;
 use honk_ebpf_common::{
     RoutingMeta, TASK_COMM_LEN,
     conn::{
@@ -82,11 +83,9 @@ impl ConntrackArgs {
         // interleaved with the runtime stores so no two of them cover adjacent
         // addresses back to back; `tcp_syn_isn|tcp_padding` (48..56) collapses
         // into one wider store.
-
         let has_routing = routing.is_some();
         let has_mac = mac.is_some();
         let has_pname = pname.is_some();
-
         unsafe {
             (&raw mut (*self).incarnation).write_unaligned(0); // Z @40
             (&raw mut (*self).dscp).write_unaligned(dscp); // R
@@ -114,19 +113,19 @@ impl ConntrackArgs {
                 ((&raw mut (*self).pname).cast::<u64>()).write_unaligned(0); // Z @20
             }
             (&raw mut (*self).trace_id).write_unaligned(0); // Z @36
-            ((&raw mut (*self).tcp_syn_isn).cast::<u64>()).write_unaligned(0); // Z @48 isn+tcp_padding
+            (
+                (&raw mut (*self).tcp_syn_isn).cast::<u64>()).write_unaligned(0, // Z @48 isn+tcp_padding
+            );
             // flags is fully defined here: the three presence bits only.
-            (&raw mut (*self).flags).write_unaligned(
-                (has_routing as u8) * CT_ARGS_HAS_ROUTING
+            (
+                &raw mut (*self).flags).write_unaligned((has_routing as u8) * CT_ARGS_HAS_ROUTING
                     | (has_mac as u8) * CT_ARGS_HAS_MAC
                     | (has_pname as u8) * CT_ARGS_HAS_PNAME,
             ); // R/Z @0
         }
-
         if let Some(mac_addr) = mac {
             self.mac.copy_from_slice(mac_addr);
         }
-
         if let Some(pname_bytes) = pname {
             self.pname.copy_from_slice(pname_bytes);
         }
@@ -292,5 +291,5 @@ fn conntrack_output() -> Option<*mut ConnState> {
 
 #[inline(always)]
 pub fn tcp_live_pinned(incarnation: u64) -> bool {
-    incarnation != 0 && TCP_LIVE_PINS.get_ptr(&incarnation).is_some()
+    incarnation != 0 && TCP_LIVE_PINS.get_ptr(incarnation).is_some()
 }
