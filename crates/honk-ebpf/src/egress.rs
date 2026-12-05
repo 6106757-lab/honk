@@ -1,11 +1,11 @@
-use crate::ctx::raw_skb;
-use crate::ctx::tc_context;
 //! TC egress programs ported from daed/wing/dae-core/control/kern/tproxy.c
 //!
 //! Contains:
 //! - `tproxy_lan_egress_l2` / `tproxy_lan_egress_l3` — refresh forward lifecycle from replies
 //! - `tproxy_wan_egress_l2` / `tproxy_wan_egress_l3` — routing + redirect to control plane
 
+use crate::ctx::raw_skb;
+use crate::ctx::tc_context;
 #![allow(clippy::too_many_arguments)]
 #![allow(unused_unsafe)]
 

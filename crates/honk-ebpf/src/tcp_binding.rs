@@ -1,4 +1,3 @@
-use crate::ctx::raw_skb;
 //! Accepted-child ownership proof and the native SYN-owner lookup.
 //!
 //! `honk_tcp_passive` binds an accepted child to the SYN published for its tuple once the
@@ -6,6 +5,7 @@ use crate::ctx::raw_skb;
 //! to that publication. Neither reads kernel memory, so both load on kernels that lack
 //! CONFIG_BPF_EVENTS and in-kernel BTF.
 
+use crate::ctx::raw_skb;
 use crate::flow::{handoff_incarnation, handoff_snapshot, redirect_incarnation};
 use crate::maps::{
     CONN_STATE_MAP, CONNTRACK_ARGS_MAP, PARAM, TCP_SOCKET_BINDING, increment_bpf_stat,

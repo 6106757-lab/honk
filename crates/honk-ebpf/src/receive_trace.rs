@@ -42,12 +42,14 @@ pub static RECEIVE_PROBE_SK: HashMap<u64, u64> = HashMap::with_max_entries(RECEI
 #[inline(always)]
 fn stage(sk: *const u8) {
     let sk = if sk.is_null() { 0 } else { sk as u64 };
-    let _ = RECEIVE_PROBE_SK.insert(bpf_get_current_pid_tgid(), sk, 0);
+    let task = bpf_get_current_pid_tgid();
+    let _ = RECEIVE_PROBE_SK.insert(&task, &sk, 0);
 }
 
 #[inline(always)]
 fn staged() -> *const u8 {
-    match RECEIVE_PROBE_SK.get_ptr(bpf_get_current_pid_tgid()) {
+    let task = bpf_get_current_pid_tgid();
+    match RECEIVE_PROBE_SK.get_ptr(&task) {
         Some(sk) => (unsafe { *sk }) as *const u8,
         None => core::ptr::null(),
     }
@@ -55,7 +57,8 @@ fn staged() -> *const u8 {
 
 #[inline(always)]
 fn unstage() {
-    let _ = RECEIVE_PROBE_SK.remove(bpf_get_current_pid_tgid());
+    let task = bpf_get_current_pid_tgid();
+    let _ = RECEIVE_PROBE_SK.remove(&task);
 }
 
 #[inline(always)]

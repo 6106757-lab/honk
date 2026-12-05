@@ -1,7 +1,7 @@
-use crate::ctx::tc_context;
 //! Deterministic sequential interleaving of lookup -> production publication -> locked snapshot.
 //! This is not a claim about live parallel-reader coverage.
 
+use crate::ctx::tc_context;
 use core::num::NonZeroU64;
 
 use aya_ebpf::programs::TcContext;

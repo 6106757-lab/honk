@@ -1,9 +1,9 @@
-use crate::ctx::raw_skb;
 //! Socket lookup/assign helpers for TC programs — the TC-side counterpart
 //! of `SockMap::redirect_sk_lookup` (which aya-ebpf only offers for
 //! `SkLookupContext` programs). All helpers release the lookup's implicit
 //! socket reference, which the verifier requires.
 
+use crate::ctx::raw_skb;
 use core::ffi::{c_long, c_void};
 
 use aya_ebpf::{Global, programs::TcContext};

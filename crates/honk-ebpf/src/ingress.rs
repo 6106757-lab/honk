@@ -1,5 +1,3 @@
-use crate::ctx::raw_skb;
-use crate::ctx::tc_context;
 //! TC ingress program entry points and helpers.
 //!
 //! `lan_ingress` intercepts LAN traffic, makes a routing decision, and
@@ -9,6 +7,8 @@ use crate::ctx::tc_context;
 //! replies from that listener back onto the original LAN interface so the
 //! three-way handshake can complete without involving host IP forwarding.
 
+use crate::ctx::raw_skb;
+use crate::ctx::tc_context;
 use core::{
     ffi::{c_long, c_void},
     mem, ptr,
@@ -228,7 +228,7 @@ fn client_reply_entry(pkt: &ParsedPacket, mut key: RedirectTuple) -> Option<Redi
     key.dst_ip = In6Addr::zero();
     key.dst_port = 0;
     CLIENT_REPLY_TRACK
-        .get_ptr(key)
+        .get_ptr(&key)
         .map(|entry| unsafe { *entry })
 }
 

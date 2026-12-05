@@ -1,6 +1,6 @@
-use crate::ctx::raw_skb;
 //! Canonical stable-element publication and refresh for tuple auxiliary maps.
 
+use crate::ctx::raw_skb;
 #![allow(clippy::too_many_arguments)]
 
 use crate::{
