@@ -1,8 +1,8 @@
 //! Canonical stable-element publication and refresh for tuple auxiliary maps.
 
-use crate::ctx::raw_skb;
 #![allow(clippy::too_many_arguments)]
 
+use crate::ctx::raw_skb;
 use crate::{
     maps::{PARAM, UDP_DECISION_SCRATCH_MAP},
     transport::ETH_HLEN,
